@@ -1,0 +1,9 @@
+node_modules/
+fake-data*.csv
+fake-data*.json
+*.log
+npm-debug.log*
+.env
+.env.*
+!.env.example
+legacy/

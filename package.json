@@ -1,0 +1,14 @@
+{
+  "name": "zh-cn-fake-data-generator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "基于 @faker-js/faker 8.3.1 的中文测试数据生成器（含国标身份证/银行卡校验）",
+  "type": "module",
+  "scripts": {
+    "gen": "node generate.js",
+    "verify": "node verify.js"
+  },
+  "dependencies": {
+    "@faker-js/faker": "8.3.1"
+  }
+}

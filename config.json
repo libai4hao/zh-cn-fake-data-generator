@@ -1,0 +1,10 @@
+{
+  "count": 1000,
+  "seed": 20260101,
+  "out": "fake-data.csv",
+  "format": "csv",
+  "bom": true,
+  "birthYearRange": [1965, 2005],
+  "provinces": [],
+  "refDate": null
+}
