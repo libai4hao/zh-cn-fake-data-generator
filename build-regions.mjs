@@ -18,13 +18,14 @@ const OUT_DIR = join(__dirname, 'data');
 const OUT = join(OUT_DIR, 'regions.json');
 
 const raw = JSON.parse(readFileSync(SRC, 'utf8'));
+const AGGREGATE_CITY_NAMES = new Set(['市辖区', '县', '省直辖县级行政区划', '自治区直辖县级行政区划']);
 
 const regions = raw.map((prov) => ({
   code: prov.code,
   name: prov.name,
   cities: (prov.children || []).map((city) => {
-    // 直辖市的市级节点名为“市辖区”，用省名替换，避免出现“市辖区”这种假地名
-    const cityName = city.name === '市辖区' ? prov.name : city.name;
+    // 聚合节点不是真实城市名，统一显示为所属省名，保留原有区划代码。
+    const cityName = AGGREGATE_CITY_NAMES.has(city.name) ? prov.name : city.name;
     return {
       code: city.code,
       name: cityName,

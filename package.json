@@ -2,13 +2,21 @@
   "name": "zh-cn-fake-data-generator",
   "version": "1.0.0",
   "private": true,
-  "description": "基于 @faker-js/faker 8.3.1 的中文测试数据生成器（含国标身份证/银行卡校验）",
+  "description": "基于 @faker-js/faker 10.6.0 的中文测试数据生成器（含国标身份证/银行卡校验）",
   "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": "^20.19.0 || ^22.13.0 || ^23.5.0 || >=24.0.0",
+    "npm": ">=10"
+  },
   "scripts": {
     "gen": "node generate.js",
-    "verify": "node verify.js"
+    "verify": "node verify.js",
+    "lint": "node --check generate.js && node --check verify.js && node --check build-regions.mjs",
+    "test": "node --test",
+    "build": "npm pack --dry-run"
   },
   "dependencies": {
-    "@faker-js/faker": "8.3.1"
+    "@faker-js/faker": "10.6.0"
   }
 }

@@ -1,8 +1,8 @@
 /**
- * generate.js —— 中文测试数据生成器（Node 18+ / ESM）
+ * generate.js —— 中文测试数据生成器（Node 20.19+ / ESM）
  *
  * 组合来源：
- *   - 姓名、性别、公司行业词、邮箱域名等“语料”来自 @faker-js/faker 8.3.1（zh_CN 语料）
+ *   - 姓名语料来自 @faker-js/faker 10.6.0（zh_CN）；性别、行业词和邮箱域名使用项目内置词表
  *   - 身份证号：GB 11643 校验码（ISO 7064:1983 MOD 11-2），地址码取真实行政区划
  *   - 银行卡号：62 开头国内 BIN + Luhn 校验位
  *   - 手机号：真实运营商号段
@@ -15,8 +15,11 @@
  *   node generate.js --config config.json     # 读取配置文件
  *   node generate.js --format json -o out.json
  */
-import { createWriteStream, readFileSync, existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createWriteStream, existsSync, readFileSync } from 'node:fs';
+import { rename, rm } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { fakerZH_CN } from '@faker-js/faker';
 
@@ -153,17 +156,12 @@ function makeContext(rng, regions, options) {
     : regions;
   if (!provincePool.length) throw new Error(`--province 未匹配到任何省份：${options.provinces.join(',')}`);
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const refDate = options.refDate ? new Date(options.refDate) : today;
-  if (Number.isNaN(refDate.getTime())) throw new Error(`refDate 不是合法日期：${options.refDate}`);
-
   return {
     rng,
     regions: provincePool,
     minYear: options.birthYearRange[0],
     maxYear: options.birthYearRange[1],
-    refMs: refDate.getTime(),
+    refMs: new Date(`${options.refDate}T00:00:00`).getTime(),
   };
 }
 
@@ -172,8 +170,10 @@ function buildRecord(ctx, seqNo) {
 
   // 行政区划
   const prov = rng.pick(ctx.regions);
-  const city = rng.pick(prov.cities.length ? prov.cities : [{ code: prov.code, name: prov.name, districts: [] }]);
-  const district = city.districts.length ? rng.pick(city.districts) : { code: `${city.code}00`, name: '' };
+  if (!prov.cities.length) throw new Error(`区划数据缺少城市节点：${prov.name}`);
+  const city = rng.pick(prov.cities);
+  if (!city.districts.length) throw new Error(`区划数据缺少区县节点：${prov.name}/${city.name}`);
+  const district = rng.pick(city.districts);
 
   // 性别 + 姓名（姓氏取常见姓氏表，名字取 faker zh_CN 语料并按性别选）
   const sexRaw = rng.next() < 0.5 ? 'male' : 'female';
@@ -252,54 +252,140 @@ const DEFAULT_CONFIG = {
   format: 'csv',
   bom: true,
   birthYearRange: [1960, 2005],
-  provinces: [], // 例：["上海", "江苏"]，空数组 = 全国
+  provinces: [], // 例：["上海", "江苏"]，空数组 = 中国大陆 31 个省级节点
   refDate: null, // 时间基准（默认取运行当天 00:00），固定后才能保证跨天也可复现
 };
+
+const OPTION_ALIASES = {
+  n: 'count', s: 'seed', o: 'out', f: 'format', c: 'config',
+  count: 'count', seed: 'seed', out: 'out', format: 'format', config: 'config',
+  bom: 'bom', province: 'province', 'birth-from': 'birth-from', 'birth-to': 'birth-to', refdate: 'refdate',
+};
+const NUMERIC_OPTIONS = new Set(['count', 'seed', 'birth-from', 'birth-to']);
 
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    if (!token.startsWith('-')) continue;
-    const key = token.replace(/^-+/, '');
-    const alias = { n: 'count', s: 'seed', o: 'out', f: 'format', c: 'config' }[key] || key;
-    const nextToken = argv[i + 1];
-    if (nextToken === undefined || nextToken.startsWith('-')) {
-      args[alias] = true;
-    } else {
-      args[alias] = nextToken;
+    if (!token.startsWith('-')) throw new Error(`无法识别的参数：${token}`);
+
+    const raw = token.replace(/^-+/, '');
+    const eqIndex = raw.indexOf('=');
+    const key = eqIndex === -1 ? raw : raw.slice(0, eqIndex);
+    const alias = OPTION_ALIASES[key];
+    if (!alias) throw new Error(`未知选项：${token}`);
+
+    let value = eqIndex === -1 ? undefined : raw.slice(eqIndex + 1);
+    if (alias === 'bom') {
+      if (value === undefined) {
+        const nextToken = argv[i + 1];
+        if (nextToken !== undefined && /^(true|false)$/i.test(nextToken)) {
+          value = nextToken;
+          i += 1;
+        } else {
+          value = 'true';
+        }
+      }
+    } else if (value === undefined) {
+      const nextToken = argv[i + 1];
+      if (nextToken === undefined) throw new Error(`${token} 缺少值`);
+      if (nextToken.startsWith('-') && !(NUMERIC_OPTIONS.has(alias) && /^-\d+(?:\.\d+)?$/.test(nextToken))) {
+        throw new Error(`${token} 缺少值`);
+      }
+      value = nextToken;
       i += 1;
     }
+
+    if (value === '') throw new Error(`${token} 缺少值`);
+    args[alias] = value;
   }
   return args;
 }
 
+function parseRefDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
+  if (!match) throw new Error(`refDate 必须是 YYYY-MM-DD 格式，收到：${value}`);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+    throw new Error(`refDate 不是合法日期：${value}`);
+  }
+  return date;
+}
+
 function loadConfig(argv) {
   const args = parseArgs(argv);
-  const cfg = { ...DEFAULT_CONFIG };
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    birthYearRange: [...DEFAULT_CONFIG.birthYearRange],
+    provinces: [...DEFAULT_CONFIG.provinces],
+  };
 
-  if (args.config) {
+  if (args.config !== undefined) {
     const cfgPath = resolve(__dirname, String(args.config));
     if (!existsSync(cfgPath)) throw new Error(`配置文件不存在：${cfgPath}`);
-    Object.assign(cfg, JSON.parse(readFileSync(cfgPath, 'utf8')));
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`配置文件不是合法 JSON：${cfgPath}（${err.message}）`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('配置文件顶层必须是 JSON 对象');
+    }
+    Object.assign(cfg, parsed);
   }
 
   if (args.count !== undefined) cfg.count = Number(args.count);
   if (args.seed !== undefined) cfg.seed = Number(args.seed);
   if (args.out !== undefined) cfg.out = String(args.out);
   if (args.format !== undefined) cfg.format = String(args.format).toLowerCase();
-  if (args.bom !== undefined) cfg.bom = String(args.bom) !== 'false';
-  if (args.province !== undefined) cfg.provinces = String(args.province).split(/[,，、\s]+/).filter(Boolean);
+  if (args.bom !== undefined) {
+    const value = String(args.bom).toLowerCase();
+    if (!['true', 'false'].includes(value)) throw new Error('--bom 仅支持 true / false');
+    cfg.bom = value === 'true';
+  }
+  if (args.province !== undefined) {
+    cfg.provinces = String(args.province).split(/[,，、]+/).map((value) => value.trim()).filter(Boolean);
+    if (!cfg.provinces.length) throw new Error('--province 至少需要一个省份名称');
+  }
   if (args['birth-from'] !== undefined) cfg.birthYearRange[0] = Number(args['birth-from']);
   if (args['birth-to'] !== undefined) cfg.birthYearRange[1] = Number(args['birth-to']);
   if (args.refdate !== undefined) cfg.refDate = String(args.refdate);
 
-  if (!Number.isInteger(cfg.count) || cfg.count < 1) throw new Error(`--count 必须是正整数，收到：${cfg.count}`);
+  if (!Number.isSafeInteger(cfg.count) || cfg.count < 1) {
+    throw new Error(`--count 必须是正整数，收到：${cfg.count}`);
+  }
+  if (cfg.seed !== null && (!Number.isSafeInteger(cfg.seed) || cfg.seed < 0)) {
+    throw new Error(`--seed 必须是非负整数或 null，收到：${cfg.seed}`);
+  }
+  if (typeof cfg.out !== 'string' || !cfg.out.trim()) throw new Error('--out 必须是非空路径');
+  cfg.format = String(cfg.format).toLowerCase();
   if (!['csv', 'json'].includes(cfg.format)) throw new Error(`--format 仅支持 csv / json，收到：${cfg.format}`);
-  if (!Array.isArray(cfg.provinces)) throw new Error('provinces 配置必须是数组');
+  if (typeof cfg.bom !== 'boolean') throw new Error('--bom 仅支持 true / false');
+  if (!Array.isArray(cfg.provinces) || cfg.provinces.some((p) => typeof p !== 'string' || !p.trim())) {
+    throw new Error('provinces 配置必须是非空字符串组成的数组');
+  }
+  cfg.provinces = cfg.provinces.map((province) => province.trim());
   if (!Array.isArray(cfg.birthYearRange) || cfg.birthYearRange.length !== 2) {
     throw new Error('birthYearRange 配置必须是 [起始年, 结束年]');
   }
+  const [minYear, maxYear] = cfg.birthYearRange;
+  if (!Number.isInteger(minYear) || !Number.isInteger(maxYear) || minYear < 1000 || maxYear > 9999) {
+    throw new Error('出生年份必须是 1000 到 9999 之间的整数');
+  }
+  if (minYear > maxYear) throw new Error('出生年份起始值不能大于结束值');
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const refDate = cfg.refDate === null ? today : parseRefDate(cfg.refDate);
+  if (refDate < new Date(2016, 0, 1)) throw new Error('refDate 不能早于 2016-01-01');
+  if (refDate < new Date(maxYear + 18, 11, 31)) {
+    throw new Error('refDate 不能早于出生年份区间结束年份加 18 年后的 12 月 31 日');
+  }
+  cfg.refDate = dash(refDate);
   return cfg;
 }
 
@@ -312,9 +398,39 @@ function csvCell(value) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-async function writeStream(stream, text) {
-  if (!stream.write(text)) {
-    await new Promise((res) => stream.once('drain', res));
+async function* outputChunks(ctx, cfg) {
+  if (cfg.format === 'csv') {
+    if (cfg.bom) yield '\uFEFF';
+    yield COLUMNS.map(csvCell).join(',') + '\n';
+  } else {
+    yield '[\n';
+  }
+
+  for (let i = 1; i <= cfg.count; i += 1) {
+    const row = buildRecord(ctx, i);
+    const orderedRow = Object.fromEntries(COLUMNS.map((column) => [column, row[column]]));
+    if (cfg.format === 'csv') {
+      yield COLUMNS.map((column) => csvCell(orderedRow[column])).join(',') + '\n';
+    } else {
+      yield (i > 1 ? ',\n' : '') + JSON.stringify(orderedRow);
+    }
+    if (i % 10000 === 0) process.stderr.write(`\r已生成 ${i}/${cfg.count}`);
+  }
+
+  if (cfg.format === 'json') yield '\n]\n';
+}
+
+async function writeOutput(outPath, ctx, cfg) {
+  const tempPath = join(dirname(outPath), `.${basename(outPath)}.tmp-${process.pid}-${Date.now()}`);
+  try {
+    await pipeline(
+      Readable.from(outputChunks(ctx, cfg), { objectMode: false }),
+      createWriteStream(tempPath, { encoding: 'utf8' }),
+    );
+    await rename(tempPath, outPath);
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw err;
   }
 }
 
@@ -326,40 +442,15 @@ async function main() {
   fakerZH_CN.seed(seed);
   const rng = createRng(seed);
   const ctx = makeContext(rng, regions, cfg);
-  const columns = COLUMNS;
-  const headers = columns;
 
   const outPath = resolve(process.cwd(), cfg.out);
-  const stream = createWriteStream(outPath, { encoding: 'utf8' });
   const startedAt = Date.now();
-
-  try {
-    if (cfg.format === 'csv') {
-      if (cfg.bom) await writeStream(stream, '\uFEFF'); // Excel 打开中文不乱码
-      await writeStream(stream, headers.map(csvCell).join(',') + '\n');
-    } else {
-      await writeStream(stream, '[\n');
-    }
-
-    for (let i = 1; i <= cfg.count; i += 1) {
-      const row = buildRecord(ctx, i);
-      if (cfg.format === 'csv') {
-        await writeStream(stream, columns.map((c) => csvCell(row[c])).join(',') + '\n');
-      } else {
-        await writeStream(stream, (i > 1 ? ',\n' : '') + JSON.stringify(row));
-      }
-      if (i % 10000 === 0) process.stderr.write(`\r已生成 ${i}/${cfg.count}`);
-    }
-
-    if (cfg.format === 'json') await writeStream(stream, '\n]\n');
-  } finally {
-    await new Promise((res) => stream.end(res));
-  }
+  await writeOutput(outPath, ctx, cfg);
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
   process.stderr.write(`\r${' '.repeat(24)}\r`);
   console.log(`✔ 已生成 ${cfg.count} 条 → ${outPath}`);
-  console.log(`  seed=${seed}  用时 ${elapsed}s  字段：${columns.join(' / ')}`);
+  console.log(`  seed=${seed}  用时 ${elapsed}s  字段：${COLUMNS.join(' / ')}`);
 }
 
 main().catch((err) => {

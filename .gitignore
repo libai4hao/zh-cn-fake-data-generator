@@ -1,6 +1,14 @@
 node_modules/
 fake-data*.csv
 fake-data*.json
+users.json
+sample*.csv
+sample*.json
+big.csv
+output.csv
+out/
+*.tmp-*
+.*.tmp-*
 *.log
 npm-debug.log*
 .env

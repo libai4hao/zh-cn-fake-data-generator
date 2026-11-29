@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const GENERATE = join(ROOT, 'generate.js');
+const VERIFY = join(ROOT, 'verify.js');
+const COLUMNS = [
+  '序号', '姓名', '性别', '出生日期', '手机号', '邮箱', '省份', '城市', '区县',
+  '详细地址', '身份证号', '银行卡号', '发卡行', '开户日期', '公司名称', '数据生成时间',
+];
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'fake-data-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function run(script, args, cwd = ROOT, env = process.env) {
+  return spawnSync(process.execPath, [script, ...args], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env,
+  });
+}
+
+function generate(dir, args) {
+  return run(GENERATE, args, dir);
+}
+
+test('valid CSV generation passes independent verification', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '20', '--seed', '42', '--refdate', '2026-01-01', '-o', out]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const verified = run(VERIFY, [out], dir);
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.match(verified.stdout, /所有校验项通过/);
+});
+
+test('JSON output uses the same ordered schema as CSV', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'valid.json');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '--format', 'json', '-o', out]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const rows = JSON.parse(readFileSync(out, 'utf8'));
+  assert.deepEqual(Object.keys(rows[0]), COLUMNS);
+});
+
+test('fixed seed and refDate reproduce byte-identical output', (t) => {
+  const dir = tempDir(t);
+  const first = join(dir, 'first.csv');
+  const second = join(dir, 'second.csv');
+  for (const out of [first, second]) {
+    const result = generate(dir, ['-n', '20', '--seed', '42', '--refdate', '2026-01-01', '-o', out]);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(readFileSync(first), readFileSync(second));
+});
+
+test('invalid count values are rejected without creating output', (t) => {
+  const cases = [
+    ['--count', '0'],
+    ['--count', '-1'],
+    ['--count', 'nope'],
+    ['--count'],
+  ];
+  for (const [index, args] of cases.entries()) {
+    const dir = tempDir(t);
+    const out = join(dir, `invalid-${index}.csv`);
+    const result = generate(dir, [...args, '-o', out]);
+    assert.notEqual(result.status, 0, `${args.join(' ')} should fail`);
+    assert.equal(existsSync(out), false, `${args.join(' ')} should not create output`);
+  }
+});
+
+test('invalid birth year ranges are rejected without creating output', (t) => {
+  const cases = [
+    ['--birth-from', '2001', '--birth-to', '2000'],
+    ['--birth-from', 'nope'],
+    ['--birth-from', '99'],
+  ];
+  for (const [index, args] of cases.entries()) {
+    const dir = tempDir(t);
+    const out = join(dir, `invalid-birth-${index}.csv`);
+    const result = generate(dir, [...args, '--seed', '42', '--refdate', '2026-01-01', '-o', out]);
+    assert.notEqual(result.status, 0, `${args.join(' ')} should fail`);
+    assert.equal(existsSync(out), false, `${args.join(' ')} should not create output`);
+  }
+});
+
+test('refDate before 2016 is rejected', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'old-ref.csv');
+  const result = generate(dir, ['-n', '1', '--refdate', '2015-12-31', '-o', out]);
+  assert.notEqual(result.status, 0);
+  assert.equal(existsSync(out), false);
+});
+
+test('birth dates after refDate are rejected', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'future-birth.csv');
+  const result = generate(dir, [
+    '-n', '1', '--birth-from', '2027', '--birth-to', '2027', '--refdate', '2026-01-01', '-o', out,
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.equal(existsSync(out), false);
+});
+
+test('missing out value is rejected instead of writing a file named true', (t) => {
+  const dir = tempDir(t);
+  const result = generate(dir, ['-n', '1', '-o']);
+  assert.notEqual(result.status, 0);
+  assert.equal(existsSync(join(dir, 'true')), false);
+});
+
+test('output stream failures are reported without an unhandled error event', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'missing', 'out.csv');
+  const result = generate(dir, ['-n', '1', '-o', out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /生成失败/);
+  assert.doesNotMatch(result.stderr, /Unhandled 'error' event/i);
+});
+
+test('invalid input does not overwrite an existing output file', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'existing.csv');
+  writeFileSync(out, 'keep-me', 'utf8');
+  const result = generate(dir, ['--count', '0', '-o', out]);
+  assert.notEqual(result.status, 0);
+  assert.equal(readFileSync(out, 'utf8'), 'keep-me');
+});
+
+test('verifier rejects empty and header-only CSV files', (t) => {
+  const cases = ['', `${COLUMNS.join(',')}\n`];
+  for (const [index, content] of cases.entries()) {
+    const dir = tempDir(t);
+    const file = join(dir, `empty-${index}.csv`);
+    writeFileSync(file, content, 'utf8');
+    const result = run(VERIFY, [file], dir);
+    assert.notEqual(result.status, 0, `case ${index} should fail`);
+  }
+});
+
+test('verifier rejects invalid limit values', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  for (const limit of ['0', '-1', 'nope']) {
+    const result = run(VERIFY, [file, '--limit', limit], dir);
+    assert.notEqual(result.status, 0, `--limit ${limit} should fail`);
+  }
+});
+
+test('verifier accepts file argument after limit option', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const result = run(VERIFY, ['--limit', '1', file], dir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /校验 1 行/);
+});
+
+test('verifier rejects compact JSON instead of reporting a false pass', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'compact.json');
+  writeFileSync(file, '{"序号":1,"姓名":"示例"}', 'utf8');
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+});
+
+test('verifier rejects gender values outside the male/female enum', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '20', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').trim().split(/\r?\n/);
+  const rowIndex = lines.findIndex((line, index) => index > 0 && line.split(',')[2] === '女');
+  assert.ok(rowIndex > 0);
+  const cells = lines[rowIndex].split(',');
+  cells[2] = '未知';
+  lines[rowIndex] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /性别/);
+});
+
+test('fixed seed output matches a stable snapshot in a fixed timezone', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'snapshot.csv');
+  const result = run(
+    GENERATE,
+    ['-n', '5', '--seed', '42', '--refdate', '2026-01-01', '-o', out],
+    dir,
+    { ...process.env, TZ: 'Asia/Shanghai' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const hash = createHash('sha256').update(readFileSync(out)).digest('hex');
+  assert.equal(hash, '27140ab2c0fd235d11dfc63ae378d17790dd1cf79316f7588a1abc8a8787be25');
+});
+
+test('unknown options and unexpected positional arguments are rejected', (t) => {
+  for (const [index, args] of [['--unknown', '1'], ['extra'], ['-n', '1', 'extra']].entries()) {
+    const dir = tempDir(t);
+    const result = generate(dir, [...args, '-o', join(dir, `unknown-${index}.csv`)]);
+    assert.notEqual(result.status, 0, `${args.join(' ')} should fail`);
+  }
+});
+
+test('invalid seed values are rejected', (t) => {
+  for (const [index, seed] of ['-1', '1.5', 'nope'].entries()) {
+    const dir = tempDir(t);
+    const out = join(dir, `seed-${index}.csv`);
+    const result = generate(dir, ['-n', '1', '--seed', seed, '-o', out]);
+    assert.notEqual(result.status, 0, `--seed ${seed} should fail`);
+    assert.equal(existsSync(out), false);
+  }
+});
+
+test('bom false omits the UTF-8 BOM and bom true writes it', (t) => {
+  for (const bom of ['false', 'true']) {
+    const dir = tempDir(t);
+    const out = join(dir, `bom-${bom}.csv`);
+    const result = generate(dir, ['-n', '1', '--bom', bom, '-o', out]);
+    assert.equal(result.status, 0, result.stderr);
+    const bytes = readFileSync(out);
+    assert.equal(bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), bom === 'true');
+  }
+});
+
+test('CLI values override config values and invalid config is rejected', (t) => {
+  const dir = tempDir(t);
+  const config = join(dir, 'config.json');
+  writeFileSync(config, JSON.stringify({ count: 2, seed: 42, refDate: '2026-01-01', out: 'config.csv' }), 'utf8');
+  const cliOut = join(dir, 'cli.csv');
+  const result = generate(dir, ['--config', config, '-n', '3', '-o', cliOut]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(cliOut, 'utf8').trim().split(/\r?\n/).length, 4);
+  assert.equal(existsSync(join(dir, 'config.csv')), false);
+
+  writeFileSync(config, '{bad json', 'utf8');
+  const invalid = generate(dir, ['--config', config, '-o', join(dir, 'invalid.csv')]);
+  assert.notEqual(invalid.status, 0);
+});
+
+test('province filtering keeps every row within the requested provinces', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'provinces.csv');
+  const result = generate(dir, ['-n', '20', '--seed', '42', '--refdate', '2026-01-01', '--province', '上海,江苏', '-o', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const lines = readFileSync(out, 'utf8').trim().split(/\r?\n/).slice(1);
+  for (const line of lines) assert.ok(['上海市', '江苏省'].includes(line.split(',')[6]));
+});
+
+test('verifier rejects unknown options and multiple input files', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  assert.notEqual(run(VERIFY, [file, '--unknown'], dir).status, 0);
+  assert.notEqual(run(VERIFY, [file, file], dir).status, 0);
+});
+
+test('verifier does not skip rows only because the sequence cell is blank', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'valid.csv');
+  const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[0] = '';
+  cells[4] = 'invalid-phone';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /总行数 2/);
+  assert.match(result.stdout, /手机号/);
+});
+
+test('province values are trimmed before matching', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'province.csv');
+  const result = generate(dir, ['-n', '5', '--seed', '42', '--refdate', '2026-01-01', '--province', ' 上海 ', '-o', out]);
+  assert.equal(result.status, 0, result.stderr);
+  const lines = readFileSync(out, 'utf8').trim().split(/\r?\n/).slice(1);
+  for (const line of lines) assert.equal(line.split(',')[6], '上海市');
+});
+
+test('config province values are trimmed before matching', (t) => {
+  const dir = tempDir(t);
+  const config = join(dir, 'config.json');
+  const out = join(dir, 'province.csv');
+  writeFileSync(config, JSON.stringify({
+    count: 1,
+    seed: 42,
+    refDate: '2026-01-01',
+    provinces: [' 上海 '],
+    out,
+  }), 'utf8');
+  const result = generate(dir, ['--config', config]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(readFileSync(out, 'utf8'), /上海市/);
+});
+
+test('verifier rejects an unclosed quote instead of swallowing later rows', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'unclosed.csv');
+  const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').trim().split(/\r?\n/);
+  const second = lines[2].split(',');
+  second[4] = 'invalid-phone';
+  lines[2] = second.join(',');
+  lines[1] += '"';
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /未闭合|引号/);
+});
+
+test('verifier rejects rows with too many or too few columns', (t) => {
+  for (const mode of ['extra', 'missing']) {
+    const dir = tempDir(t);
+    const file = join(dir, `${mode}.csv`);
+    const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+    assert.equal(generated.status, 0, generated.stderr);
+
+    const lines = readFileSync(file, 'utf8').trim().split(/\r?\n/);
+    const cells = lines[1].split(',');
+    if (mode === 'extra') cells.push('extra');
+    else cells.pop();
+    lines[1] = cells.join(',');
+    writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+    const result = run(VERIFY, [file], dir);
+    assert.notEqual(result.status, 0, `${mode} columns should fail`);
+    assert.match(result.stderr, /列数/);
+  }
+});
