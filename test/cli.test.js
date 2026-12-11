@@ -174,12 +174,78 @@ test('verifier accepts file argument after limit option', (t) => {
   assert.match(result.stdout, /校验 1 行/);
 });
 
-test('verifier rejects compact JSON instead of reporting a false pass', (t) => {
+test('verifier rejects a JSON file whose top level is not an array', (t) => {
   const dir = tempDir(t);
   const file = join(dir, 'compact.json');
   writeFileSync(file, '{"序号":1,"姓名":"示例"}', 'utf8');
   const result = run(VERIFY, [file], dir);
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /对象数组/);
+});
+
+test('valid JSON generation passes independent verification', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'valid.json');
+  const generated = generate(dir, ['-n', '20', '--seed', '42', '--refdate', '2026-01-01', '--format', 'json', '-o', out]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const verified = run(VERIFY, [out], dir);
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.match(verified.stdout, /格式：JSON/);
+  assert.match(verified.stdout, /所有校验项通过/);
+});
+
+test('verifier flags tampered values in JSON output', (t) => {
+  const dir = tempDir(t);
+  const out = join(dir, 'tampered.json');
+  const generated = generate(dir, ['-n', '5', '--seed', '42', '--refdate', '2026-01-01', '--format', 'json', '-o', out]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const rows = JSON.parse(readFileSync(out, 'utf8'));
+  rows[0]['手机号'] = '12345';
+  const id = rows[1]['身份证号'];
+  rows[1]['身份证号'] = `${id.slice(0, 17)}${id[17] === 'X' ? '0' : 'X'}`;
+  writeFileSync(out, JSON.stringify(rows, null, 2), 'utf8');
+
+  const result = run(VERIFY, [out], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /手机号/);
+  assert.match(result.stdout, /身份证/);
+});
+
+test('verifier rejects JSON objects with missing or unknown fields', (t) => {
+  for (const mode of ['missing', 'unknown']) {
+    const dir = tempDir(t);
+    const out = join(dir, `${mode}.json`);
+    const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '--format', 'json', '-o', out]);
+    assert.equal(generated.status, 0, generated.stderr);
+
+    const rows = JSON.parse(readFileSync(out, 'utf8'));
+    if (mode === 'missing') delete rows[0]['银行卡号'];
+    else rows[0]['备注'] = '多出来的字段';
+    writeFileSync(out, JSON.stringify(rows, null, 2), 'utf8');
+
+    const result = run(VERIFY, [out], dir);
+    assert.notEqual(result.status, 0, `${mode} fields should fail`);
+    assert.match(result.stderr, mode === 'missing' ? /缺少字段/ : /未知字段/);
+  }
+});
+
+test('CSV and JSON outputs carry identical values for the same seed', (t) => {
+  const dir = tempDir(t);
+  const csv = join(dir, 'parity.csv');
+  const json = join(dir, 'parity.json');
+  const args = ['-n', '10', '--seed', '42', '--refdate', '2026-01-01'];
+  assert.equal(generate(dir, [...args, '-o', csv]).status, 0);
+  assert.equal(generate(dir, [...args, '--format', 'json', '-o', json]).status, 0);
+
+  const lines = readFileSync(csv, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const header = lines[0].split(',');
+  const rows = JSON.parse(readFileSync(json, 'utf8'));
+  assert.equal(rows.length, lines.length - 1);
+  rows.forEach((row, index) => {
+    assert.deepEqual(header.map((column) => String(row[column])), lines[index + 1].split(','));
+  });
 });
 
 test('verifier rejects gender values outside the male/female enum', (t) => {

@@ -1,5 +1,5 @@
 /**
- * verify.js —— 校验生成结果的“国标正确性”
+ * verify.js —— 校验生成结果的“国标正确性”（CSV / JSON 双格式）
  *
  * 与 generate.js 使用相互独立的实现（不复用同一套函数），避免自证自洽。
  * 检查项：
@@ -8,6 +8,8 @@
  *   3. 身份证第 17 位性别标志与“性别”列一致（奇男偶女）
  *   4. 银行卡号为 62 开头、长度合法、Luhn 校验通过
  *   5. 手机号为 11 位且符合 1[3-9] 号段格式
+ *
+ * 输入格式按内容判断：以 `[` 开头视为 JSON 对象数组，其他按 CSV 解析。
  *
  * 用法：node verify.js [文件路径] [--limit 5000]
  */
@@ -75,7 +77,7 @@ function isValidDate(y, mo, d) {
   return date.getFullYear() === y && date.getMonth() === mo - 1 && date.getDate() === d;
 }
 
-/* ---------- CSV 解析（支持引号包裹） ---------- */
+/* ---------- 输入解析：CSV ---------- */
 
 function parseCsv(text) {
   const rows = [];
@@ -98,6 +100,61 @@ function parseCsv(text) {
   return rows;
 }
 
+function loadCsv(raw) {
+  const rows = parseCsv(raw);
+  const header = rows.shift();
+  if (!header || header.length === 0) throw new Error('CSV 缺少表头');
+  if (new Set(header).size !== header.length) throw new Error('CSV 表头包含重复列名');
+  const missingColumns = REQUIRED_COLUMNS.filter((column) => !header.includes(column));
+  if (missingColumns.length) throw new Error(`CSV 缺少必要列：${missingColumns.join(',')}`);
+
+  const records = [];
+  for (const row of rows) {
+    if (!row.length || row.every((cell) => cell.trim() === '')) continue;
+    if (row.length !== header.length) {
+      throw new Error(`CSV 第 ${records.length + 1} 行列数异常：期望 ${header.length} 列，实际 ${row.length} 列`);
+    }
+    records.push(Object.fromEntries(header.map((h, i) => [h, row[i] ?? ''])));
+  }
+  return { kind: 'CSV', records };
+}
+
+/* ---------- 输入解析：JSON ---------- */
+
+function loadJson(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`JSON 解析失败：${err.message}`);
+  }
+  if (!Array.isArray(data)) throw new Error('JSON 顶层必须是对象数组（单个对象无法逐条校验）');
+
+  const records = data.map((item, index) => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`JSON 第 ${index + 1} 个元素不是对象`);
+    }
+    return item;
+  });
+
+  for (const [index, record] of records.entries()) {
+    const keys = Object.keys(record);
+    const missing = REQUIRED_COLUMNS.filter((column) => !keys.includes(column));
+    if (missing.length) throw new Error(`JSON 第 ${index + 1} 个对象缺少字段：${missing.join(',')}`);
+    const extra = keys.filter((key) => !REQUIRED_COLUMNS.includes(key));
+    if (extra.length) throw new Error(`JSON 第 ${index + 1} 个对象含未知字段：${extra.join(',')}`);
+  }
+  return { kind: 'JSON', records };
+}
+
+/* ---------- 取值归一化：JSON 里的序号是数字，统一按字符串校验 ---------- */
+
+const asText = (value) => (value === null || value === undefined ? '' : String(value));
+
+function normalize(record) {
+  return Object.fromEntries(REQUIRED_COLUMNS.map((column) => [column, asText(record[column])]));
+}
+
 /* ---------- 区划索引 ---------- */
 
 const regions = JSON.parse(readFileSync(join(__dirname, 'data', 'regions.json'), 'utf8'));
@@ -110,6 +167,44 @@ for (const p of regions) {
   }
 }
 
+/* ---------- 单条记录校验 ---------- */
+
+function checkRecord(rec, stat) {
+  const where = `第 ${rec['序号']} 行`;
+
+  // 1/2/3. 身份证
+  const id = rec['身份证号'];
+  if (!/^\d{17}[\dX]$/.test(id)) stat.idBad.push(`${where} 格式异常 ${id}`);
+  else {
+    if (gb11643Check(id.slice(0, 17)) !== id[17]) stat.idBad.push(`${where} 校验码错 ${id}`);
+    const y = Number(id.slice(6, 10));
+    const mo = Number(id.slice(10, 12));
+    const d = Number(id.slice(12, 14));
+    if (!isValidDate(y, mo, d)) stat.idBad.push(`${where} 出生日期非法 ${id}`);
+    const expectBirth = rec['出生日期'];
+    if (expectBirth !== `${id.slice(6, 10)}-${id.slice(10, 12)}-${id.slice(12, 14)}`) {
+      stat.idBad.push(`${where} 出生日期与身份证不一致 ${expectBirth} vs ${id}`);
+    }
+    const addr = index.get(id.slice(0, 6));
+    if (!addr) stat.addressBad.push(`${where} 地址码不存在 ${id.slice(0, 6)}`);
+    else if (PLACEHOLDER_CITY_NAMES.has(addr.city)) {
+      stat.addressBad.push(`${where} 地址包含区划聚合名称 ${id.slice(0, 6)} → ${addr.province}/${addr.city}/${addr.district}`);
+    } else if (addr.province !== rec['省份'] || addr.city !== rec['城市'] || (addr.district && addr.district !== rec['区县'])) {
+      stat.addressBad.push(`${where} 地址与区划码不匹配 ${id.slice(0, 6)} → ${addr.province}/${addr.city}/${addr.district}`);
+    }
+    const flag = Number(id[16]);
+    if (!['男', '女'].includes(rec['性别'])) stat.sexBad.push(`${where} 性别列异常 ${rec['性别']}`);
+    else if ((flag % 2 === 1) !== (rec['性别'] === '男')) stat.sexBad.push(`${where} 性别标志与性别列不一致 ${id} ${rec['性别']}`);
+  }
+
+  // 4. 银行卡
+  const card = rec['银行卡号'];
+  if (!/^62\d{14,17}$/.test(card) || !luhnValid(card)) stat.cardBad.push(`${where} 卡号 Luhn 失败 ${card}`);
+
+  // 5. 手机号
+  if (!/^1[3-9]\d{9}$/.test(rec['手机号'])) stat.phoneBad.push(`${where} 手机号异常 ${rec['手机号']}`);
+}
+
 /* ---------- 主流程 ---------- */
 
 function main() {
@@ -117,67 +212,24 @@ function main() {
   const path = resolve(process.cwd(), fileArg);
   const raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
   const trimmed = raw.trimStart();
-  if (!trimmed) throw new Error('CSV 文件为空');
-  if (/^[\[{]/.test(trimmed)) throw new Error('verify.js 只支持 CSV，不能校验 JSON 输出');
+  if (!trimmed) throw new Error('文件为空');
 
-  const rows = parseCsv(raw);
-  const header = rows.shift();
-  if (!header || header.length === 0) throw new Error('CSV 缺少表头');
-  if (new Set(header).size !== header.length) throw new Error('CSV 表头包含重复列名');
-  const missingColumns = REQUIRED_COLUMNS.filter((column) => !header.includes(column));
-  if (missingColumns.length) throw new Error(`CSV 缺少必要列：${missingColumns.join(',')}`);
+  const isJson = trimmed.startsWith('[') || trimmed.startsWith('{');
+  const source = isJson ? loadJson(trimmed) : loadCsv(raw);
 
   const stat = {
     total: 0, checked: 0,
     idBad: [], cardBad: [], phoneBad: [], addressBad: [], sexBad: [],
   };
 
-  for (const row of rows) {
-    if (!row.length || row.every((cell) => cell.trim() === '')) continue;
+  for (const record of source.records) {
     stat.total += 1;
     if (stat.checked >= limit) continue;
-    if (row.length !== header.length) {
-      throw new Error(`第 ${stat.total} 行列数异常：期望 ${header.length} 列，实际 ${row.length} 列`);
-    }
     stat.checked += 1;
-
-    const rec = Object.fromEntries(header.map((h, i) => [h, row[i] ?? '']));
-    const id = rec['身份证号'];
-    const where = `第 ${rec['序号']} 行`;
-
-    // 1/2/3. 身份证
-    if (!/^\d{17}[\dX]$/.test(id)) stat.idBad.push(`${where} 格式异常 ${id}`);
-    else {
-      if (gb11643Check(id.slice(0, 17)) !== id[17]) stat.idBad.push(`${where} 校验码错 ${id}`);
-      const y = Number(id.slice(6, 10));
-      const mo = Number(id.slice(10, 12));
-      const d = Number(id.slice(12, 14));
-      if (!isValidDate(y, mo, d)) stat.idBad.push(`${where} 出生日期非法 ${id}`);
-      const expectBirth = rec['出生日期'];
-      if (expectBirth !== `${id.slice(6, 10)}-${id.slice(10, 12)}-${id.slice(12, 14)}`) {
-        stat.idBad.push(`${where} 出生日期与身份证不一致 ${expectBirth} vs ${id}`);
-      }
-      const addr = index.get(id.slice(0, 6));
-      if (!addr) stat.addressBad.push(`${where} 地址码不存在 ${id.slice(0, 6)}`);
-      else if (PLACEHOLDER_CITY_NAMES.has(addr.city)) {
-        stat.addressBad.push(`${where} 地址包含区划聚合名称 ${id.slice(0, 6)} → ${addr.province}/${addr.city}/${addr.district}`);
-      } else if (addr.province !== rec['省份'] || addr.city !== rec['城市'] || (addr.district && addr.district !== rec['区县'])) {
-        stat.addressBad.push(`${where} 地址与区划码不匹配 ${id.slice(0, 6)} → ${addr.province}/${addr.city}/${addr.district}`);
-      }
-      const flag = Number(id[16]);
-      if (!['男', '女'].includes(rec['性别'])) stat.sexBad.push(`${where} 性别列异常 ${rec['性别']}`);
-      else if ((flag % 2 === 1) !== (rec['性别'] === '男')) stat.sexBad.push(`${where} 性别标志与性别列不一致 ${id} ${rec['性别']}`);
-    }
-
-    // 4. 银行卡
-    const card = rec['银行卡号'];
-    if (!/^62\d{14,17}$/.test(card) || !luhnValid(card)) stat.cardBad.push(`${where} 卡号 Luhn 失败 ${card}`);
-
-    // 5. 手机号
-    if (!/^1[3-9]\d{9}$/.test(rec['手机号'])) stat.phoneBad.push(`${where} 手机号异常 ${rec['手机号']}`);
+    checkRecord(normalize(record), stat);
   }
 
-  if (stat.total === 0) throw new Error('CSV 没有可校验的数据行');
+  if (stat.total === 0) throw new Error(`${source.kind} 没有可校验的数据行`);
 
   const failList = [
     ['身份证', stat.idBad], ['区划码', stat.addressBad], ['性别标志', stat.sexBad],
@@ -185,6 +237,7 @@ function main() {
   ];
 
   console.log(`文件：${path}`);
+  console.log(`格式：${source.kind}`);
   console.log(`总行数 ${stat.total}，校验 ${stat.checked} 行`);
   let failed = 0;
   for (const [name, list] of failList) {
