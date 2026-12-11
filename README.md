@@ -8,7 +8,7 @@
 - 支持 CSV / JSON 输出，CSV 默认写入 UTF-8 BOM，便于 Excel 打开。
 - 支持固定随机种子、省份筛选、出生年份区间和时间基准，结果可复现。
 - 流式写入临时文件，全部成功后原子替换目标文件，避免失败时留下半成品。
-- 提供独立 CSV 校验器，复核身份证、区划、性别标志、银行卡和手机号格式。
+- 提供独立校验器，CSV 与 JSON 输出都能复核身份证、区划、性别标志、银行卡和手机号格式。
 - 随仓库提供中国大陆 31 个省级节点、342 个城市节点、2978 个区县节点，无需首次重建。
 
 ## 快速开始
@@ -29,6 +29,9 @@ node generate.js -n 1000 --seed 42
 
 # 生成 JSON
 node generate.js -n 1000 --format json -o users.json
+
+# 校验输出（CSV / JSON 都可，按内容自动识别）
+node verify.js users.json
 
 # 仅生成上海、江苏的数据
 node generate.js --province 上海,江苏
@@ -55,7 +58,7 @@ npm test
 npm run build
 ```
 
-`build` 使用 `npm pack --dry-run` 检查打包内容，不会生成 tarball。
+`build` 使用 `npm pack --dry-run` 检查打包内容，不会生成 tarball。上述三项由 GitHub Actions 在 Node 20 / 22 / 24（含一个 Windows runner）上自动执行，并额外跑一遍 CSV 与 JSON 的端到端生成 + 校验，见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
 
 ## 配置与输出
 
@@ -78,7 +81,7 @@ npm run build
 - 银行卡是否为 62 开头、长度合法并通过 Luhn 校验；
 - 手机号是否为 11 位且匹配 `1[3-9]` 格式。
 
-校验通过只表示格式和内部一致性符合规则，**不表示身份真实、数据唯一或可用于真实业务**。当前校验器只支持 CSV，不能直接校验 JSON；空文件、仅表头和 `--limit 0` 等零校验场景会报错退出。
+校验通过只表示格式和内部一致性符合规则，**不表示身份真实、数据唯一或可用于真实业务**。校验器接受 CSV 和 JSON 两种输出（按文件内容自动识别，JSON 需为对象数组）；空文件、仅表头、零数据行和 `--limit 0` 等零校验场景会报错退出。
 
 ## 文档
 
