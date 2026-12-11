@@ -136,7 +136,7 @@ function luhnCheckDigit(digitsWithoutCheck) {
 }
 
 /* ------------------------------------------------------------------ *
- * 4. 表单行生成
+ * 4. 字段生成器与记录构造
  * ------------------------------------------------------------------ */
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -165,80 +165,165 @@ function makeContext(rng, regions, options) {
   };
 }
 
+/**
+ * 字段生成器注册表。
+ *
+ * 契约：
+ *   name      生成器名称，仅用于报错定位
+ *   columns   该生成器负责写出的列，必须全部属于 COLUMNS，且不得与其他生成器重复
+ *   generate  (ctx, state, record) => 该生成器负责的列
+ *
+ * state 用来在生成器之间传递中间值（区划节点、性别、生日 Date），不进输出；
+ * record 是已生成的部分记录，便于后置字段读取前序结果。
+ *
+ * 执行顺序 = 随机数消耗顺序：调整 FIELDS 顺序会让固定种子的既有输出整体变化。
+ * 新增字段时把生成器追加到数组末尾、再把列名插到 COLUMNS 的目标位置，
+ * 就能在不打乱既有随机序列的前提下加列（只需重算一次快照）。
+ */
+const FIELDS = [
+  {
+    name: 'seq',
+    columns: ['序号'],
+    generate: (_ctx, state) => ({ 序号: state.seqNo }),
+  },
+  {
+    name: 'region',
+    columns: ['省份', '城市', '区县'],
+    generate: (ctx, state) => {
+      const prov = ctx.rng.pick(ctx.regions);
+      if (!prov.cities.length) throw new Error(`区划数据缺少城市节点：${prov.name}`);
+      const city = ctx.rng.pick(prov.cities);
+      if (!city.districts.length) throw new Error(`区划数据缺少区县节点：${prov.name}/${city.name}`);
+      const district = ctx.rng.pick(city.districts);
+      Object.assign(state, { prov, city, district });
+      return { 省份: prov.name, 城市: city.name, 区县: district.name };
+    },
+  },
+  {
+    name: 'identity',
+    columns: ['姓名', '性别'],
+    // 姓氏取常见姓氏表，名字取 faker zh_CN 语料并按性别选
+    generate: (ctx, state) => {
+      const sexRaw = ctx.rng.next() < 0.5 ? 'male' : 'female';
+      const name = `${ctx.rng.pick(SURNAMES)}${fakerZH_CN.person.firstName(sexRaw)}`;
+      state.sex = sexRaw === 'male' ? '男' : '女';
+      return { 姓名: name, 性别: state.sex };
+    },
+  },
+  {
+    name: 'birthdate',
+    columns: ['出生日期'],
+    generate: (ctx, state) => {
+      const startMs = new Date(ctx.minYear, 0, 1).getTime();
+      const endMs = new Date(ctx.maxYear, 11, 31).getTime();
+      state.birthday = ctx.rng.date(startMs, endMs);
+      return { 出生日期: dash(state.birthday) };
+    },
+  },
+  {
+    name: 'idCard',
+    columns: ['身份证号'],
+    // 真实区划码 + 出生日期 + 顺序码(奇男偶女) + GB 11643 校验码
+    generate: (ctx, state) => {
+      const orderBase = ctx.rng.int(0, 499) * 2; // 偶数
+      const order = pad(state.sex === '男' ? orderBase + 1 : orderBase, 3);
+      const body = `${state.district.code}${ymd(state.birthday)}${order}`;
+      return { 身份证号: body + idCheckCode(body) };
+    },
+  },
+  {
+    name: 'bankCard',
+    columns: ['银行卡号', '发卡行'],
+    // BIN + 随机位 + Luhn 校验位
+    generate: (ctx) => {
+      const bank = ctx.rng.pick(BANKS);
+      const body = bank.bin + ctx.rng.digits(bank.len - bank.bin.length - 1);
+      return { 银行卡号: body + luhnCheckDigit(body), 发卡行: bank.name };
+    },
+  },
+  {
+    name: 'mobile',
+    columns: ['手机号'],
+    generate: (ctx) => ({ 手机号: ctx.rng.pick(MOBILE_PREFIX) + ctx.rng.digits(8) }),
+  },
+  {
+    name: 'address',
+    columns: ['详细地址'],
+    // 直辖市的省、市同名，拼地址时省去重复的城市名
+    generate: (ctx, state) => {
+      const { prov, city, district } = state;
+      const streetNo = ctx.rng.int(1, 999);
+      const street = ctx.rng.pick(STREETS);
+      const building = ctx.rng.int(1, 12);
+      const unit = ctx.rng.int(1, 4);
+      const room = ctx.rng.int(1, 30);
+      const label = city.name === prov.name ? `${prov.name}${district.name}` : `${prov.name}${city.name}${district.name}`;
+      return { 详细地址: `${label}${street}${streetNo}号${building}栋${unit}单元${pad(room)}室` };
+    },
+  },
+  {
+    name: 'company',
+    columns: ['公司名称'],
+    generate: (ctx, state) => {
+      const industry = ctx.rng.pick(INDUSTRIES);
+      const cityShort = state.city.name.replace(/(市|地区|盟|自治州|特别行政区)$/, '');
+      return { 公司名称: `${cityShort}${industry}有限公司` };
+    },
+  },
+  {
+    name: 'openDate',
+    columns: ['开户日期'],
+    // 成年后 18~30 年，且不晚于时间基准
+    generate: (ctx, state) => {
+      const { birthday } = state;
+      const openStart = new Date(birthday.getFullYear() + 18, birthday.getMonth(), birthday.getDate()).getTime();
+      const openEnd = Math.min(
+        new Date(birthday.getFullYear() + 30, birthday.getMonth(), birthday.getDate()).getTime(),
+        ctx.refMs
+      );
+      const openDate = openEnd > openStart ? ctx.rng.date(openStart, openEnd) : new Date(openEnd);
+      return { 开户日期: dash(openDate) };
+    },
+  },
+  {
+    name: 'generatedAt',
+    columns: ['数据生成时间'],
+    generate: (ctx) => ({ 数据生成时间: dt(ctx.rng.date(new Date(2016, 0, 1).getTime(), ctx.refMs)) }),
+  },
+  {
+    name: 'email',
+    columns: ['邮箱'],
+    generate: (ctx) => ({ 邮箱: `user${ctx.rng.digits(6)}@${ctx.rng.pick(EMAIL_PROVIDERS)}` }),
+  },
+];
+
+/** 启动时自检：COLUMNS、FIELDS 声明必须一一对应，避免加字段时漏改一处而静默产出空列 */
+function assertFieldCoverage() {
+  const declared = new Map();
+  for (const field of FIELDS) {
+    if (!Array.isArray(field.columns) || field.columns.length === 0) {
+      throw new Error(`字段生成器 ${field.name} 未声明 columns`);
+    }
+    for (const column of field.columns) {
+      if (!COLUMNS.includes(column)) throw new Error(`字段生成器 ${field.name} 声明了输出列之外的列：${column}`);
+      if (declared.has(column)) throw new Error(`输出列被重复声明：${column}（${declared.get(column)} / ${field.name}）`);
+      declared.set(column, field.name);
+    }
+  }
+  const missing = COLUMNS.filter((column) => !declared.has(column));
+  if (missing.length) throw new Error(`以下输出列没有生成器负责：${missing.join(',')}`);
+}
+
 function buildRecord(ctx, seqNo) {
-  const { rng } = ctx;
+  const state = { seqNo };
+  const record = {};
+  for (const field of FIELDS) {
+    Object.assign(record, field.generate(ctx, state, record));
+  }
 
-  // 行政区划
-  const prov = rng.pick(ctx.regions);
-  if (!prov.cities.length) throw new Error(`区划数据缺少城市节点：${prov.name}`);
-  const city = rng.pick(prov.cities);
-  if (!city.districts.length) throw new Error(`区划数据缺少区县节点：${prov.name}/${city.name}`);
-  const district = rng.pick(city.districts);
-
-  // 性别 + 姓名（姓氏取常见姓氏表，名字取 faker zh_CN 语料并按性别选）
-  const sexRaw = rng.next() < 0.5 ? 'male' : 'female';
-  const sex = sexRaw === 'male' ? '男' : '女';
-  const name = `${rng.pick(SURNAMES)}${fakerZH_CN.person.firstName(sexRaw)}`;
-
-  // 出生日期
-  const startMs = new Date(ctx.minYear, 0, 1).getTime();
-  const endMs = new Date(ctx.maxYear, 11, 31).getTime();
-  const birthday = rng.date(startMs, endMs);
-
-  // 身份证：真实区划码 + 出生日期 + 顺序码(奇男偶女) + 校验码
-  const orderBase = rng.int(0, 499) * 2; // 偶数
-  const order = pad(sex === '男' ? orderBase + 1 : orderBase, 3);
-  const idBody = `${district.code}${ymd(birthday)}${order}`;
-  const idCard = idBody + idCheckCode(idBody);
-
-  // 银行卡：BIN + 随机位 + Luhn 校验位
-  const bank = rng.pick(BANKS);
-  const body = bank.bin + rng.digits(bank.len - bank.bin.length - 1);
-  const bankCard = body + luhnCheckDigit(body);
-
-  // 手机号
-  const phone = rng.pick(MOBILE_PREFIX) + rng.digits(8);
-
-  // 地址（直辖市的省、市同名，拼地址时省去重复的城市名）
-  const streetNo = rng.int(1, 999);
-  const regionLabel = city.name === prov.name ? `${prov.name}${district.name}` : `${prov.name}${city.name}${district.name}`;
-  const detail = `${regionLabel}${rng.pick(STREETS)}${streetNo}号${rng.int(1, 12)}栋${rng.int(1, 4)}单元${pad(rng.int(1, 30))}室`;
-
-  // 公司
-  const cityShort = city.name.replace(/(市|地区|盟|自治州|特别行政区)$/, '');
-  const company = `${cityShort}${rng.pick(INDUSTRIES)}有限公司`;
-
-  // 日期：开户日期（成年后 18~30 年，不晚于今天）、注册时间
-  const openStart = new Date(birthday.getFullYear() + 18, birthday.getMonth(), birthday.getDate()).getTime();
-  const openEnd = Math.min(
-    new Date(birthday.getFullYear() + 30, birthday.getMonth(), birthday.getDate()).getTime(),
-    ctx.refMs
-  );
-  const openDate = openEnd > openStart ? rng.date(openStart, openEnd) : new Date(openEnd);
-  const signupAt = rng.date(new Date(2016, 0, 1).getTime(), ctx.refMs);
-
-  // 邮箱
-  const localPart = `user${rng.digits(6)}`;
-  const email = `${localPart}@${rng.pick(EMAIL_PROVIDERS)}`;
-
-  return {
-    序号: seqNo,
-    姓名: name,
-    性别: sex,
-    出生日期: dash(birthday),
-    手机号: phone,
-    邮箱: email,
-    省份: prov.name,
-    城市: city.name,
-    区县: district.name,
-    详细地址: detail,
-    身份证号: idCard,
-    银行卡号: bankCard,
-    发卡行: bank.name,
-    开户日期: dash(openDate),
-    公司名称: company,
-    数据生成时间: dt(signupAt),
-  };
+  const ordered = {};
+  for (const column of COLUMNS) ordered[column] = record[column];
+  return ordered;
 }
 
 /* ------------------------------------------------------------------ *
@@ -435,6 +520,7 @@ async function writeOutput(outPath, ctx, cfg) {
 }
 
 async function main() {
+  assertFieldCoverage();
   const cfg = loadConfig(process.argv.slice(2));
 
   const regions = JSON.parse(readFileSync(join(__dirname, 'data', 'regions.json'), 'utf8'));
