@@ -274,6 +274,51 @@ test('buildRecord is reusable through the module interface', async () => {
   assert.equal(record['省份'], '上海市');
 });
 
+test('verifier rejects CSV files with unknown columns', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'extra-column.csv');
+  const generated = generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const rows = [lines[0] + ',备注', ...lines.slice(1).map((line) => `${line},x`)];
+  writeFileSync(file, `${rows.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /未知列/);
+});
+
+test('verifier rejects JSON numeric identity fields', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'numeric.json');
+  const generated = generate(dir, ['-n', '2', '--seed', '42', '--refdate', '2026-01-01', '--format', 'json', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  rows[0]['手机号'] = 13800138000;
+  writeFileSync(file, JSON.stringify(rows, null, 2), 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /字符串/);
+});
+
+test('structure errors are reported even beyond --limit', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'structure.csv');
+  const generated = generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  lines[3] += ',x';
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, ['--limit', '1', file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /列数/);
+});
+
 test('verifier rejects gender values outside the male/female enum', (t) => {
   const dir = tempDir(t);
   const file = join(dir, 'valid.csv');

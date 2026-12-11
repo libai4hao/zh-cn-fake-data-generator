@@ -23,6 +23,8 @@ const REQUIRED_COLUMNS = [
   '详细地址', '身份证号', '银行卡号', '发卡行', '开户日期', '公司名称', '数据生成时间',
 ];
 const PLACEHOLDER_CITY_NAMES = new Set(['市辖区', '县', '省直辖县级行政区划', '自治区直辖县级行政区划']);
+// 这些列必须以字符串出现：数字会丢前导零（手机号）或末位精度（身份证号、银行卡号）
+const STRING_ONLY_COLUMNS = ['手机号', '身份证号', '银行卡号'];
 
 function parseArgs(argv) {
   let file = null;
@@ -107,6 +109,11 @@ function loadCsv(raw) {
   if (new Set(header).size !== header.length) throw new Error('CSV 表头包含重复列名');
   const missingColumns = REQUIRED_COLUMNS.filter((column) => !header.includes(column));
   if (missingColumns.length) throw new Error(`CSV 缺少必要列：${missingColumns.join(',')}`);
+  const unknownColumns = header.filter((column) => !REQUIRED_COLUMNS.includes(column));
+  if (unknownColumns.length) {
+    const labels = unknownColumns.map((column) => (column === '' ? '(空列名)' : column));
+    throw new Error(`CSV 含未知列：${labels.join(',')}（与 JSON 校验口径一致，不接受额外列）`);
+  }
 
   const records = [];
   for (const row of rows) {
@@ -143,6 +150,11 @@ function loadJson(text) {
     if (missing.length) throw new Error(`JSON 第 ${index + 1} 个对象缺少字段：${missing.join(',')}`);
     const extra = keys.filter((key) => !REQUIRED_COLUMNS.includes(key));
     if (extra.length) throw new Error(`JSON 第 ${index + 1} 个对象含未知字段：${extra.join(',')}`);
+    for (const column of STRING_ONLY_COLUMNS) {
+      if (typeof record[column] === 'number') {
+        throw new Error(`JSON 第 ${index + 1} 个对象的「${column}」是数字，应以字符串保存（数字会丢前导零和末位精度）`);
+      }
+    }
   }
   return { kind: 'JSON', records };
 }

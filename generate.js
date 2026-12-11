@@ -519,9 +519,12 @@ async function writeOutput(outPath, ctx, cfg) {
   }
 }
 
-async function main() {
+/**
+ * 生成入口。参数与 CLI 一致，可显式传入，便于在脚本里复用（不会读取调用方的 process.argv）。
+ */
+async function run(argv = process.argv.slice(2)) {
   assertFieldCoverage();
-  const cfg = loadConfig(process.argv.slice(2));
+  const cfg = loadConfig(argv);
 
   const regions = JSON.parse(readFileSync(join(__dirname, 'data', 'regions.json'), 'utf8'));
   const seed = cfg.seed ?? Math.floor(Math.random() * 1e9);
@@ -560,13 +563,13 @@ export {
   buildRecord,
   createRng,
   loadConfig,
-  main,
   makeContext,
   outputChunks,
+  run,
 };
 
 if (isDirectRun()) {
-  main().catch((err) => {
+  run().catch((err) => {
     console.error(`✘ 生成失败：${err.message}`);
     process.exitCode = 1;
   });
