@@ -539,7 +539,35 @@ async function main() {
   console.log(`  seed=${seed}  用时 ${elapsed}s  字段：${COLUMNS.join(' / ')}`);
 }
 
-main().catch((err) => {
-  console.error(`✘ 生成失败：${err.message}`);
-  process.exitCode = 1;
-});
+/**
+ * 判断当前模块是否被直接执行（node generate.js），而不是被 import。
+ * 不用 import.meta.main：它在 Node 22.13 / 23.5 上还不存在，而本项目的支持范围包含这些版本。
+ */
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const normalize = (p) => {
+    const resolved = resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(entry) === normalize(fileURLToPath(import.meta.url));
+}
+
+export {
+  COLUMNS,
+  FIELDS,
+  assertFieldCoverage,
+  buildRecord,
+  createRng,
+  loadConfig,
+  main,
+  makeContext,
+  outputChunks,
+};
+
+if (isDirectRun()) {
+  main().catch((err) => {
+    console.error(`✘ 生成失败：${err.message}`);
+    process.exitCode = 1;
+  });
+}

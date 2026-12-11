@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GENERATE = join(ROOT, 'generate.js');
@@ -246,6 +246,32 @@ test('CSV and JSON outputs carry identical values for the same seed', (t) => {
   rows.forEach((row, index) => {
     assert.deepEqual(header.map((column) => String(row[column])), lines[index + 1].split(','));
   });
+});
+
+test('importing generate.js does not run the CLI', (t) => {
+  const dir = tempDir(t);
+  const url = JSON.stringify(pathToFileURL(GENERATE).href);
+  const result = spawnSync(process.execPath, ['-e', `import(${url})`], {
+    cwd: dir,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(dir), [], 'import 不应生成任何文件');
+});
+
+test('buildRecord is reusable through the module interface', async () => {
+  const mod = await import(pathToFileURL(GENERATE).href);
+  const regions = JSON.parse(readFileSync(join(ROOT, 'data', 'regions.json'), 'utf8'));
+  const ctx = mod.makeContext(mod.createRng(7), regions, {
+    provinces: ['上海'],
+    birthYearRange: [1980, 2000],
+    refDate: '2026-01-01',
+  });
+  const record = mod.buildRecord(ctx, 1);
+  assert.deepEqual(Object.keys(record), mod.COLUMNS);
+  assert.equal(record['序号'], 1);
+  assert.equal(record['省份'], '上海市');
 });
 
 test('verifier rejects gender values outside the male/female enum', (t) => {
