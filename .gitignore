@@ -11,6 +11,7 @@ out/
 .*.tmp-*
 *.log
 npm-debug.log*
+*.tgz
 .env
 .env.*
 !.env.example

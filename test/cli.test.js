@@ -21,6 +21,24 @@ function tempDir(t) {
   return dir;
 }
 
+function splitCsvRow(line) {
+  const cells = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') { cell += '"'; i += 1; }
+      else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') { cells.push(cell); cell = ''; }
+    else cell += ch;
+  }
+  cells.push(cell);
+  return cells;
+}
+
 function run(script, args, cwd = ROOT, env = process.env) {
   return spawnSync(process.execPath, [script, ...args], {
     cwd,
@@ -240,11 +258,13 @@ test('CSV and JSON outputs carry identical values for the same seed', (t) => {
   assert.equal(generate(dir, [...args, '--format', 'json', '-o', json]).status, 0);
 
   const lines = readFileSync(csv, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
-  const header = lines[0].split(',');
+  const header = splitCsvRow(lines[0]);
   const rows = JSON.parse(readFileSync(json, 'utf8'));
   assert.equal(rows.length, lines.length - 1);
   rows.forEach((row, index) => {
-    assert.deepEqual(header.map((column) => String(row[column])), lines[index + 1].split(','));
+    const cells = splitCsvRow(lines[index + 1]);
+    assert.equal(cells.length, header.length, `第 ${index + 1} 行列数应与表头一致`);
+    assert.deepEqual(header.map((column) => String(row[column])), cells);
   });
 });
 

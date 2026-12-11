@@ -166,6 +166,18 @@ function makeContext(rng, regions, options) {
 }
 
 /**
+ * 生成器之间的隐式依赖检查。FIELDS 顺序被改坏时给出可定位的报错，
+ * 而不是让下游抛 Cannot read properties of undefined。
+ */
+function need(state, keys, name) {
+  for (const key of keys) {
+    if (state[key] === undefined) {
+      throw new Error(`字段生成器 ${name} 依赖 state.${key}，请检查 FIELDS 中前置生成器是否存在及其顺序`);
+    }
+  }
+}
+
+/**
  * 字段生成器注册表。
  *
  * 契约：
@@ -225,6 +237,7 @@ const FIELDS = [
     columns: ['身份证号'],
     // 真实区划码 + 出生日期 + 顺序码(奇男偶女) + GB 11643 校验码
     generate: (ctx, state) => {
+      need(state, ['district', 'sex', 'birthday'], 'idCard');
       const orderBase = ctx.rng.int(0, 499) * 2; // 偶数
       const order = pad(state.sex === '男' ? orderBase + 1 : orderBase, 3);
       const body = `${state.district.code}${ymd(state.birthday)}${order}`;
@@ -251,6 +264,7 @@ const FIELDS = [
     columns: ['详细地址'],
     // 直辖市的省、市同名，拼地址时省去重复的城市名
     generate: (ctx, state) => {
+      need(state, ['prov', 'city', 'district'], 'address');
       const { prov, city, district } = state;
       const streetNo = ctx.rng.int(1, 999);
       const street = ctx.rng.pick(STREETS);
@@ -265,6 +279,7 @@ const FIELDS = [
     name: 'company',
     columns: ['公司名称'],
     generate: (ctx, state) => {
+      need(state, ['city'], 'company');
       const industry = ctx.rng.pick(INDUSTRIES);
       const cityShort = state.city.name.replace(/(市|地区|盟|自治州|特别行政区)$/, '');
       return { 公司名称: `${cityShort}${industry}有限公司` };
@@ -275,6 +290,7 @@ const FIELDS = [
     columns: ['开户日期'],
     // 成年后 18~30 年，且不晚于时间基准
     generate: (ctx, state) => {
+      need(state, ['birthday'], 'openDate');
       const { birthday } = state;
       const openStart = new Date(birthday.getFullYear() + 18, birthday.getMonth(), birthday.getDate()).getTime();
       const openEnd = Math.min(
@@ -492,12 +508,11 @@ async function* outputChunks(ctx, cfg) {
   }
 
   for (let i = 1; i <= cfg.count; i += 1) {
-    const row = buildRecord(ctx, i);
-    const orderedRow = Object.fromEntries(COLUMNS.map((column) => [column, row[column]]));
+    const row = buildRecord(ctx, i); // 已按 COLUMNS 排序
     if (cfg.format === 'csv') {
-      yield COLUMNS.map((column) => csvCell(orderedRow[column])).join(',') + '\n';
+      yield COLUMNS.map((column) => csvCell(row[column])).join(',') + '\n';
     } else {
-      yield (i > 1 ? ',\n' : '') + JSON.stringify(orderedRow);
+      yield (i > 1 ? ',\n' : '') + JSON.stringify(row);
     }
     if (i % 10000 === 0) process.stderr.write(`\r已生成 ${i}/${cfg.count}`);
   }
