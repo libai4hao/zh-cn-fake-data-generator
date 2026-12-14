@@ -150,7 +150,32 @@ const ymd = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())
 const dash = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const dt = (d) => `${dash(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
+/**
+ * 模块入口入参校验。缺 refDate 时 old 实现会让 NaN 流进日期列，而校验器又不查这两列，
+ * 结果是"脏数据 + 全部通过"，所以在入口就拦掉。
+ */
+function assertContextOptions(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error('makeContext 需要 options 对象：{ provinces, birthYearRange, refDate }');
+  }
+  if (!Array.isArray(options.provinces)) {
+    throw new Error('makeContext 的 options.provinces 必须是字符串数组（空数组表示全部省级节点）');
+  }
+  const range = options.birthYearRange;
+  if (!Array.isArray(range) || range.length !== 2 || !range.every((year) => Number.isInteger(year))) {
+    throw new Error('makeContext 的 options.birthYearRange 必须是 [起始年, 结束年] 两项整数');
+  }
+  if (range[0] > range[1]) {
+    throw new Error('makeContext 的 options.birthYearRange 起始年不能大于结束年');
+  }
+  if (options.refDate === undefined || options.refDate === null || options.refDate === '') {
+    throw new Error('makeContext 的 options.refDate 必填（YYYY-MM-DD），缺省会生成 NaN 日期列');
+  }
+  return parseRefDate(options.refDate);
+}
+
 function makeContext(rng, regions, options) {
+  const refDate = assertContextOptions(options);
   const provincePool = options.provinces.length
     ? regions.filter((p) => options.provinces.some((k) => p.name.includes(k)))
     : regions;
@@ -161,7 +186,7 @@ function makeContext(rng, regions, options) {
     regions: provincePool,
     minYear: options.birthYearRange[0],
     maxYear: options.birthYearRange[1],
-    refMs: new Date(`${options.refDate}T00:00:00`).getTime(),
+    refMs: refDate.getTime(),
   };
 }
 
@@ -416,6 +441,19 @@ function parseRefDate(value) {
   return date;
 }
 
+/**
+ * 配置形状校验。必须在 CLI 覆盖之前执行：CLI 会按数组下标写 birthYearRange，
+ * 若配置文件里是字符串或 null，下标写入会先抛裸 TypeError，把原本写好的中文提示顶掉。
+ */
+function assertConfigShape(source, cfg) {
+  if (!Array.isArray(cfg.birthYearRange) || cfg.birthYearRange.length !== 2) {
+    throw new Error(`${source} birthYearRange 必须是 [起始年, 结束年] 两项数组，例如 [1990, 2000]`);
+  }
+  if (!Array.isArray(cfg.provinces) || cfg.provinces.some((province) => typeof province !== 'string' || !province.trim())) {
+    throw new Error(`${source} provinces 必须是非空字符串组成的数组，例如 ["上海","江苏"]`);
+  }
+}
+
 function loadConfig(argv) {
   const args = parseArgs(argv);
   const cfg = {
@@ -437,6 +475,7 @@ function loadConfig(argv) {
       throw new Error('配置文件顶层必须是 JSON 对象');
     }
     Object.assign(cfg, parsed);
+    assertConfigShape(`配置文件 ${cfgPath}`, cfg);
   }
 
   if (args.count !== undefined) cfg.count = Number(args.count);
@@ -452,8 +491,13 @@ function loadConfig(argv) {
     cfg.provinces = String(args.province).split(/[,，、]+/).map((value) => value.trim()).filter(Boolean);
     if (!cfg.provinces.length) throw new Error('--province 至少需要一个省份名称');
   }
-  if (args['birth-from'] !== undefined) cfg.birthYearRange[0] = Number(args['birth-from']);
-  if (args['birth-to'] !== undefined) cfg.birthYearRange[1] = Number(args['birth-to']);
+  // 整体赋值而不是下标写入：任何形状问题都只会走到下面的校验分支，不会抛裸 TypeError
+  if (args['birth-from'] !== undefined) {
+    cfg.birthYearRange = [Number(args['birth-from']), cfg.birthYearRange[1]];
+  }
+  if (args['birth-to'] !== undefined) {
+    cfg.birthYearRange = [cfg.birthYearRange[0], Number(args['birth-to'])];
+  }
   if (args.refdate !== undefined) cfg.refDate = String(args.refdate);
 
   if (!Number.isSafeInteger(cfg.count) || cfg.count < 1) {

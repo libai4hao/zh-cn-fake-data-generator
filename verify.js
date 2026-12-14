@@ -8,6 +8,8 @@
  *   3. 身份证第 17 位性别标志与“性别”列一致（奇男偶女）
  *   4. 银行卡号为 62 开头、长度合法、Luhn 校验通过
  *   5. 手机号为 11 位且符合 1[3-9] 号段格式
+ *   6. 出生日期 / 开户日期 / 数据生成时间格式合法，开户日期不早于出生后 18 年，
+ *      数据生成时间不早于 2016-01-01（日期列曾被 NaN-NaN-NaN 整列漏过）
  *
  * 输入格式按内容判断：以 `[` 开头视为 JSON 对象数组，其他按 CSV 解析。
  *
@@ -79,32 +81,78 @@ function isValidDate(y, mo, d) {
   return date.getFullYear() === y && date.getMonth() === mo - 1 && date.getDate() === d;
 }
 
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
+
+/** 解析 YYYY-MM-DD，日历不合法（如 2026-02-30）也返回 null */
+function parseYmd(text) {
+  const match = DATE_RE.exec(String(text).trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!isValidDate(year, month, day)) return null;
+  return { year, month, day };
+}
+
+/** 解析 YYYY-MM-DD HH:MM:SS */
+function parseDateTime(text) {
+  const match = DATETIME_RE.exec(String(text).trim());
+  if (!match) return null;
+  const date = parseYmd(`${match[1]}-${match[2]}-${match[3]}`);
+  if (!date) return null;
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  return new Date(date.year, date.month - 1, date.day, hour, minute, second);
+}
+
 /* ---------- 输入解析：CSV ---------- */
 
 function parseCsv(text) {
+  // 每行带上物理行号：报错文案是给人对着编辑器数的，必须与文件行号一致
   const rows = [];
   let row = [];
   let cell = '';
   let quoted = false;
+  let line = 1;
+  let rowLine = 1;
+  const pushRow = () => {
+    rows.push({ cells: row, line: rowLine });
+    row = [];
+  };
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (quoted) {
       if (ch === '"') {
         if (text[i + 1] === '"') { cell += '"'; i += 1; } else { quoted = false; }
-      } else cell += ch;
+      } else {
+        if (ch === '\n') line += 1;
+        cell += ch;
+      }
     } else if (ch === '"') quoted = true;
     else if (ch === ',') { row.push(cell); cell = ''; }
-    else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
-    else if (ch !== '\r') cell += ch;
+    else if (ch === '\n') {
+      row.push(cell);
+      cell = '';
+      pushRow();
+      line += 1;
+      rowLine = line;
+    } else if (ch !== '\r') cell += ch;
   }
-  if (cell.length || row.length) { row.push(cell); rows.push(row); }
+  if (cell.length || row.length) {
+    row.push(cell);
+    pushRow();
+  }
   if (quoted) throw new Error('CSV 存在未闭合的引号');
   return rows;
 }
 
 function loadCsv(raw) {
   const rows = parseCsv(raw);
-  const header = rows.shift();
+  const headerRow = rows.shift();
+  const header = headerRow ? headerRow.cells : null;
   if (!header || header.length === 0) throw new Error('CSV 缺少表头');
   if (new Set(header).size !== header.length) throw new Error('CSV 表头包含重复列名');
   const missingColumns = REQUIRED_COLUMNS.filter((column) => !header.includes(column));
@@ -116,10 +164,10 @@ function loadCsv(raw) {
   }
 
   const records = [];
-  for (const row of rows) {
+  for (const { cells: row, line: lineNo } of rows) {
     if (!row.length || row.every((cell) => cell.trim() === '')) continue;
     if (row.length !== header.length) {
-      throw new Error(`CSV 第 ${records.length + 1} 行列数异常：期望 ${header.length} 列，实际 ${row.length} 列`);
+      throw new Error(`CSV 第 ${lineNo} 行列数异常：期望 ${header.length} 列，实际 ${row.length} 列`);
     }
     records.push(Object.fromEntries(header.map((h, i) => [h, row[i] ?? ''])));
   }
@@ -215,6 +263,25 @@ function checkRecord(rec, stat) {
 
   // 5. 手机号
   if (!/^1[3-9]\d{9}$/.test(rec['手机号'])) stat.phoneBad.push(`${where} 手机号异常 ${rec['手机号']}`);
+
+  // 6. 日期列
+  const birth = parseYmd(rec['出生日期']);
+  if (!birth) stat.dateBad.push(`${where} 出生日期格式异常 ${rec['出生日期']}`);
+
+  const open = parseYmd(rec['开户日期']);
+  if (!open) stat.dateBad.push(`${where} 开户日期格式异常 ${rec['开户日期']}`);
+  else if (birth) {
+    const earliestOpen = new Date(birth.year + 18, birth.month - 1, birth.day);
+    if (new Date(open.year, open.month - 1, open.day) < earliestOpen) {
+      stat.dateBad.push(`${where} 开户日期早于出生后 18 年 ${rec['出生日期']} → ${rec['开户日期']}`);
+    }
+  }
+
+  const generatedAt = parseDateTime(rec['数据生成时间']);
+  if (!generatedAt) stat.dateBad.push(`${where} 数据生成时间格式异常 ${rec['数据生成时间']}`);
+  else if (generatedAt < new Date(2016, 0, 1)) {
+    stat.dateBad.push(`${where} 数据生成时间早于 2016-01-01 ${rec['数据生成时间']}`);
+  }
 }
 
 /* ---------- 主流程 ---------- */
@@ -231,7 +298,7 @@ function main() {
 
   const stat = {
     total: 0, checked: 0,
-    idBad: [], cardBad: [], phoneBad: [], addressBad: [], sexBad: [],
+    idBad: [], cardBad: [], phoneBad: [], addressBad: [], sexBad: [], dateBad: [],
   };
 
   for (const record of source.records) {
@@ -245,7 +312,7 @@ function main() {
 
   const failList = [
     ['身份证', stat.idBad], ['区划码', stat.addressBad], ['性别标志', stat.sexBad],
-    ['银行卡', stat.cardBad], ['手机号', stat.phoneBad],
+    ['银行卡', stat.cardBad], ['手机号', stat.phoneBad], ['日期列', stat.dateBad],
   ];
 
   console.log(`文件：${path}`);
@@ -264,7 +331,7 @@ function main() {
     console.error(`\n✘ 共 ${failed} 处异常`);
     process.exitCode = 1;
   } else {
-    console.log('\n✔ 所有校验项通过（GB 11643 校验码 / Luhn / 区划码 / 性别标志 / 手机号格式）');
+    console.log('\n✔ 所有校验项通过（GB 11643 校验码 / Luhn / 区划码 / 性别标志 / 手机号格式 / 日期列格式）');
   }
 }
 

@@ -516,3 +516,108 @@ test('verifier rejects rows with too many or too few columns', (t) => {
     assert.match(result.stderr, /列数/);
   }
 });
+
+test('config shape errors surface as validation messages instead of TypeErrors', (t) => {
+  const cases = [
+    { body: '{ "count": 2, "birthYearRange": "1990-2000" }', args: ['--birth-from', '1980'], pattern: /birthYearRange 必须是/ },
+    { body: '{ "count": 2, "birthYearRange": null }', args: ['--birth-to', '1999'], pattern: /birthYearRange 必须是/ },
+    { body: '{ "count": 2, "birthYearRange": [1990] }', args: ['--birth-from', '1980'], pattern: /birthYearRange 必须是/ },
+    { body: '{ "count": 2, "provinces": "上海" }', args: ['--province', '江苏'], pattern: /provinces 必须是/ },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const dir = tempDir(t);
+    const config = join(dir, 'config.json');
+    const out = join(dir, `shape-${index}.csv`);
+    writeFileSync(config, item.body, 'utf8');
+
+    const result = generate(dir, ['--config', config, ...item.args, '-o', out]);
+    assert.notEqual(result.status, 0, `${item.body} 应直接报错，不能被 CLI 覆盖掩盖`);
+    assert.match(result.stderr, item.pattern);
+    assert.doesNotMatch(result.stderr, /Cannot assign to read only property|Cannot set properties of/);
+    assert.equal(existsSync(out), false);
+  }
+});
+
+test('makeContext validates options instead of emitting NaN dates', async () => {
+  const mod = await import(pathToFileURL(GENERATE).href);
+  const regions = JSON.parse(readFileSync(join(ROOT, 'data', 'regions.json'), 'utf8'));
+  const rng = mod.createRng(7);
+  const base = { provinces: [], birthYearRange: [1980, 2000], refDate: '2026-01-01' };
+
+  assert.throws(() => mod.makeContext(rng, regions, { ...base, refDate: undefined }), /refDate/);
+  assert.throws(() => mod.makeContext(rng, regions, { ...base, provinces: undefined }), /provinces/);
+  assert.throws(() => mod.makeContext(rng, regions, { ...base, provinces: '上海' }), /provinces/);
+  assert.throws(() => mod.makeContext(rng, regions, { ...base, birthYearRange: '1990-2000' }), /birthYearRange/);
+  assert.throws(() => mod.makeContext(rng, regions, { ...base, birthYearRange: [2000, 1980] }), /birthYearRange/);
+});
+
+test('verifier flags malformed date columns that used to pass silently', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'nan-dates.csv');
+  const generated = generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[13] = 'NaN-NaN-NaN';
+  cells[15] = 'NaN-NaN-NaN NaN:NaN:NaN';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /日期列：2 处异常/);
+});
+
+test('verifier rejects an open date earlier than 18 years after birth', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'young-open.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  const [birthYear] = cells[3].split('-');
+  cells[13] = `${Number(birthYear) + 10}-01-01`;
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /开户日期早于出生后 18 年/);
+});
+
+test('verifier rejects calendar-invalid birth dates', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'invalid-date.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[3] = '2026-02-30';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /出生日期格式异常/);
+});
+
+test('column-count errors report the physical CSV line number', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'line-number.csv');
+  const generated = generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  assert.equal(lines.length, 4, '表头 + 3 条数据');
+  const cells = lines[3].split(',');
+  cells.pop();
+  lines[3] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /CSV 第 4 行/);
+});
