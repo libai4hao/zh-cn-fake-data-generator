@@ -788,3 +788,20 @@ test('--refdate today accepts data generated on an earlier day', (t) => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /时间基准 \d{4}-\d{2}-\d{2}（今天）/);
 });
+
+test('--unique prints the scope it actually covered', (t) => {
+  const dir = tempDir(t);
+  const clean = join(dir, 'clean.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', clean]).status, 0);
+  const file = duplicateRows(dir, clean, 'dup.csv');
+
+  const full = run(VERIFY, [file, '--unique'], dir);
+  assert.match(full.stdout, /✘ 唯一性：4 处异常（范围：全文件）/);
+
+  const narrow = run(VERIFY, [file, '--unique', '--limit', '1'], dir);
+  assert.equal(narrow.status, 0, '重复在采样范围之外时不该报错\n' + narrow.stdout);
+  assert.match(narrow.stdout, /✔ 唯一性：全部通过（范围：前 1 行，--limit 1）/);
+
+  const wide = run(VERIFY, [file, '--unique', '--limit', '100'], dir);
+  assert.match(wide.stdout, /（范围：全文件）/, '--limit 大于总行数时应按全文件算');
+});

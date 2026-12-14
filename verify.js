@@ -405,6 +405,11 @@ function main() {
     ['唯一性', unique ? stat.dupBad : null],
   ];
 
+  // 查重只覆盖实际校验过的行，把这层范围写出来，免得把"前 5000 行唯一"当成全文件结论
+  const uniqueScope = limit === Infinity || stat.checked >= stat.total
+    ? '全文件'
+    : `前 ${stat.checked} 行，--limit ${limit}`;
+
   console.log(`文件：${path}`);
   console.log(`格式：${source.kind}`);
   console.log(`总行数 ${stat.total}，校验 ${stat.checked} 行`);
@@ -413,13 +418,14 @@ function main() {
     : `时间基准 未指定${refNote || '（跳过日期列上界校验，加 --refdate 2026-01-01 可启用）'}`);
   let failed = 0;
   for (const [name, list] of failList) {
+    const scope = name === '唯一性' && list !== null ? `（范围：${uniqueScope}）` : '';
     if (list === null) {
-      console.log(`- ${name}：跳过（加 --unique 启用身份证 / 手机号 / 银行卡查重）`);
+      console.log(`- ${name}：跳过（加 --unique 启用身份证 / 手机号 / 银行卡 / 邮箱查重）`);
       continue;
     }
     failed += list.length;
     const mark = list.length === 0 ? '✔' : '✘';
-    console.log(`${mark} ${name}：${list.length ? `${list.length} 处异常` : '全部通过'}`);
+    console.log(`${mark} ${name}：${list.length ? `${list.length} 处异常` : '全部通过'}${scope}`);
     list.slice(0, 5).forEach((msg) => console.log(`    - ${msg}`));
     if (list.length > 5) console.log(`    … 其余 ${list.length - 5} 处略`);
   }
