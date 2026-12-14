@@ -28,7 +28,8 @@ const PLACEHOLDER_CITY_NAMES = new Set(['市辖区', '县', '省直辖县级行�
 // 这些列必须以字符串出现：数字会丢前导零（手机号）或末位精度（身份证号、银行卡号）
 const STRING_ONLY_COLUMNS = ['手机号', '身份证号', '银行卡号'];
 // 加了 --unique 才查的列：查重需要额外内存，默认不付这个代价
-const UNIQUE_COLUMNS = ['身份证号', '手机号', '银行卡号'];
+// 邮箱池子最小，实测 2 万条量级就会撞（身份证 / 手机号 / 银行卡同期仍是 0），所以它必须在内
+const UNIQUE_COLUMNS = ['身份证号', '手机号', '银行卡号', '邮箱'];
 
 function startOfToday() {
   const now = new Date();

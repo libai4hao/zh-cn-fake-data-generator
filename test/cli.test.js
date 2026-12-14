@@ -698,7 +698,7 @@ function duplicateRows(dir, source, name) {
   return file;
 }
 
-test('--unique reports duplicated id cards, phones and bank cards', (t) => {
+test('--unique reports duplicated id cards, phones, bank cards and emails', (t) => {
   const dir = tempDir(t);
   const clean = join(dir, 'clean.csv');
   assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', clean]).status, 0);
@@ -706,10 +706,35 @@ test('--unique reports duplicated id cards, phones and bank cards', (t) => {
 
   const result = run(VERIFY, [file, '--unique'], dir);
   assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /✘ 唯一性：3 处异常/);
+  assert.match(result.stdout, /✘ 唯一性：4 处异常/);
   assert.match(result.stdout, /身份证号 与第/);
   assert.match(result.stdout, /手机号 与第/);
   assert.match(result.stdout, /银行卡号 与第/);
+  assert.match(result.stdout, /邮箱 与第/);
+});
+
+test('--unique catches an email duplicated while the other columns differ', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'dup-email.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]).status, 0);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const columns = lines[0].split(',');
+  const emailAt = columns.indexOf('邮箱');
+  const first = lines[1].split(',');
+  const third = lines[3].split(',');
+  assert.notEqual(third[emailAt], first[emailAt], '前提：三条数据的邮箱本来不同');
+  third[emailAt] = first[emailAt];
+  lines[3] = third.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file, '--unique'], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /✘ 唯一性：1 处异常/);
+  assert.match(result.stdout, new RegExp(`第 3 行 邮箱 与第 1 行重复 ${first[emailAt]}`));
+
+  const skipped = run(VERIFY, [file], dir);
+  assert.equal(skipped.status, 0, '不开 --unique 时不该报邮箱重复');
 });
 
 test('duplicates stay unreported without --unique', (t) => {
