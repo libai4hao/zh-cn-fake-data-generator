@@ -31,6 +31,7 @@ const STRING_ONLY_COLUMNS = ['手机号', '身份证号', '银行卡号'];
 function parseArgs(argv) {
   let file = null;
   let limit = Infinity;
+  let refDate = null;
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--limit') {
@@ -40,6 +41,14 @@ function parseArgs(argv) {
       }
       limit = Number(value);
       i += 1;
+    } else if (token === '--refdate') {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith('-')) throw new Error('--refdate 缺少值');
+      const ymd = parseYmd(value);
+      if (!ymd) throw new Error(`--refdate 必须是合法日期 YYYY-MM-DD，收到：${value}`);
+      refDate = new Date(ymd.year, ymd.month - 1, ymd.day);
+      if (refDate < new Date(2016, 0, 1)) throw new Error('--refdate 不能早于 2016-01-01');
+      i += 1;
     } else if (token.startsWith('-')) {
       throw new Error(`未知选项：${token}`);
     } else if (file === null) {
@@ -48,7 +57,7 @@ function parseArgs(argv) {
       throw new Error(`只能指定一个待校验文件，收到额外参数：${token}`);
     }
   }
-  return { file: file ?? 'fake-data.csv', limit };
+  return { file: file ?? 'fake-data.csv', limit, refDate };
 }
 
 /* ---------- 独立实现的校验算法 ---------- */
@@ -93,6 +102,12 @@ function parseYmd(text) {
   const day = Number(match[3]);
   if (!isValidDate(year, month, day)) return null;
   return { year, month, day };
+}
+
+/** 反序列化回 YYYY-MM-DD，仅用于报错文案 */
+function formatYmd(date) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /** 解析 YYYY-MM-DD HH:MM:SS */
@@ -229,7 +244,7 @@ for (const p of regions) {
 
 /* ---------- 单条记录校验 ---------- */
 
-function checkRecord(rec, stat) {
+function checkRecord(rec, stat, refDate = null) {
   const where = `第 ${rec['序号']} 行`;
 
   // 1/2/3. 身份证
@@ -269,11 +284,17 @@ function checkRecord(rec, stat) {
   if (!birth) stat.dateBad.push(`${where} 出生日期格式异常 ${rec['出生日期']}`);
 
   const open = parseYmd(rec['开户日期']);
+  const openDate = open ? new Date(open.year, open.month - 1, open.day) : null;
   if (!open) stat.dateBad.push(`${where} 开户日期格式异常 ${rec['开户日期']}`);
-  else if (birth) {
-    const earliestOpen = new Date(birth.year + 18, birth.month - 1, birth.day);
-    if (new Date(open.year, open.month - 1, open.day) < earliestOpen) {
-      stat.dateBad.push(`${where} 开户日期早于出生后 18 年 ${rec['出生日期']} → ${rec['开户日期']}`);
+  else {
+    if (birth) {
+      const earliestOpen = new Date(birth.year + 18, birth.month - 1, birth.day);
+      if (openDate < earliestOpen) {
+        stat.dateBad.push(`${where} 开户日期早于出生后 18 年 ${rec['出生日期']} → ${rec['开户日期']}`);
+      }
+    }
+    if (refDate && openDate > refDate) {
+      stat.dateBad.push(`${where} 开户日期晚于时间基准 ${rec['开户日期']} > ${formatYmd(refDate)}`);
     }
   }
 
@@ -281,13 +302,15 @@ function checkRecord(rec, stat) {
   if (!generatedAt) stat.dateBad.push(`${where} 数据生成时间格式异常 ${rec['数据生成时间']}`);
   else if (generatedAt < new Date(2016, 0, 1)) {
     stat.dateBad.push(`${where} 数据生成时间早于 2016-01-01 ${rec['数据生成时间']}`);
+  } else if (refDate && generatedAt > refDate) {
+    stat.dateBad.push(`${where} 数据生成时间晚于时间基准 ${rec['数据生成时间']} > ${formatYmd(refDate)}`);
   }
 }
 
 /* ---------- 主流程 ---------- */
 
 function main() {
-  const { file: fileArg, limit } = parseArgs(process.argv.slice(2));
+  const { file: fileArg, limit, refDate } = parseArgs(process.argv.slice(2));
   const path = resolve(process.cwd(), fileArg);
   const raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
   const trimmed = raw.trimStart();
@@ -305,7 +328,7 @@ function main() {
     stat.total += 1;
     if (stat.checked >= limit) continue;
     stat.checked += 1;
-    checkRecord(normalize(record), stat);
+    checkRecord(normalize(record), stat, refDate);
   }
 
   if (stat.total === 0) throw new Error(`${source.kind} 没有可校验的数据行`);
@@ -318,6 +341,7 @@ function main() {
   console.log(`文件：${path}`);
   console.log(`格式：${source.kind}`);
   console.log(`总行数 ${stat.total}，校验 ${stat.checked} 行`);
+  console.log(refDate ? `时间基准 ${formatYmd(refDate)}（校验日期列上界）` : '时间基准 未指定（跳过日期列上界校验，加 --refdate 2026-01-01 可启用）');
   let failed = 0;
   for (const [name, list] of failList) {
     failed += list.length;

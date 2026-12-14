@@ -621,3 +621,72 @@ test('column-count errors report the physical CSV line number', (t) => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /CSV 第 4 行/);
 });
+
+test('verifier enforces the ref-date ceiling on open dates when --refdate is given', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'open-after-ref.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[13] = '2026-06-01';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const withoutRef = run(VERIFY, [file], dir);
+  assert.equal(withoutRef.status, 0, '不给 --refdate 时不查上界');
+  assert.match(withoutRef.stdout, /时间基准 未指定/);
+
+  const withRef = run(VERIFY, [file, '--refdate', '2026-01-01'], dir);
+  assert.notEqual(withRef.status, 0);
+  assert.match(withRef.stdout, /开户日期晚于时间基准 2026-06-01 > 2026-01-01/);
+});
+
+test('verifier enforces the ref-date ceiling on generated timestamps', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'generated-after-ref.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[15] = '2026-03-01 08:00:00';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const result = run(VERIFY, [file, '--refdate', '2026-01-01'], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /数据生成时间晚于时间基准/);
+});
+
+test('verifier rejects an unparsable or too-early --refdate', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'plain.csv');
+  const generated = generate(dir, ['-n', '1', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const bad = run(VERIFY, [file, '--refdate', '2026-02-30'], dir);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /--refdate 必须是合法日期/);
+
+  const missing = run(VERIFY, [file, '--refdate'], dir);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /--refdate 缺少值/);
+
+  const tooEarly = run(VERIFY, [file, '--refdate', '2015-12-31'], dir);
+  assert.notEqual(tooEarly.status, 0);
+  assert.match(tooEarly.stderr, /不能早于 2016-01-01/);
+});
+
+test('verifier passes a freshly generated file with --refdate', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'clean.csv');
+  const generated = generate(dir, ['-n', '5', '--seed', '42', '--refdate', '2026-01-01', '-o', file]);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const result = run(VERIFY, [file, '--refdate', '2026-01-01'], dir);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /日期列：全部通过/);
+  assert.match(result.stdout, /时间基准 2026-01-01/);
+});
