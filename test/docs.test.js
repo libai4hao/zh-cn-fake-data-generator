@@ -135,24 +135,35 @@ test('the exports claimed in 代码地图 §10 are a subset of what generate.js 
 test('verifier categories in README and 使用文档 match the ones verify.js actually reports', () => {
   const failList = VER.match(/const failList = \[([\s\S]*?)\];/)[1];
   const categories = [...failList.matchAll(/'([^']+)'/g)].map((m) => m[1]);
-  assert.equal(categories.length, 6);
+  assert.equal(categories.length, 7);
   // README 用的是人话（“身份证地址码”），这里登记每类在 README 里的说法
   const readmeWords = {
     身份证: /身份证/, 区划码: /地址码|区划/, 性别标志: /性别/,
-    银行卡: /银行卡/, 手机号: /手机号/, 日期列: /日期/,
+    银行卡: /银行卡/, 手机号: /手机号/, 日期列: /日期/, 唯一性: /唯一/,
   };
   for (const category of categories) {
     assert.ok(readmeWords[category], `新增校验类目「${category}」后要在这里登记 README 里的说法`);
     assert.match(README, readmeWords[category], `README 校验边界没有提到「${category}」类`);
   }
   const items = section(GUIDE, '校验项：').split(/\r?\n/).filter((line) => /^\d+\. /.test(line));
-  assert.equal(items.length, 7, `使用文档校验项应为 7 条，实际 ${items.length}`);
+  assert.equal(items.length, 8, `使用文档校验项应为 8 条，实际 ${items.length}`);
+});
+
+test('the region counts quoted in 使用文档 match data/regions.meta.json', () => {
+  const meta = JSON.parse(read('data/regions.meta.json'));
+  const section9 = section(GUIDE, '## 9. 行政区划数据');
+  assert.match(section9, new RegExp(`中国大陆 ${meta.counts.provinces} 个省级节点`));
+  assert.match(section9, new RegExp(`${meta.counts.cities} 个城市节点`));
+  assert.match(section9, new RegExp(`${meta.counts.districts} 个区县节点`));
+  // 重建换了来源版本就该同步文档；没记录版本时文档要说明
+  if (meta.sourceVersion) assert.match(section9, new RegExp(`china-division@${meta.sourceVersion.replace(/\./g, '\\.')}`));
+  else assert.match(section9, /没有记录 `china-division` 版本/);
 });
 
 test('verifier options used in the docs are the ones parseArgs accepts', () => {
   const parseArgs = VER.slice(VER.indexOf('function parseArgs'), VER.indexOf('function parseArgs') + 1800);
   const accepted = new Set([...parseArgs.matchAll(/token === '(--[\w-]+)'/g)].map((m) => m[1]));
-  assert.deepEqual([...accepted].sort(), ['--limit', '--refdate']);
+  assert.deepEqual([...accepted].sort(), ['--limit', '--refdate', '--unique']);
 
   const commands = [...GUIDE.matchAll(/node verify\.js[^\n`]*/g)].map((m) => m[0])
     .concat([...CODE_MAP.matchAll(/node verify\.js[^\n`]*/g)].map((m) => m[0]));

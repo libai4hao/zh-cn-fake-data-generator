@@ -690,3 +690,76 @@ test('verifier passes a freshly generated file with --refdate', (t) => {
   assert.match(result.stdout, /日期列：全部通过/);
   assert.match(result.stdout, /时间基准 2026-01-01/);
 });
+
+function duplicateRows(dir, source, name) {
+  const lines = readFileSync(source, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const file = join(dir, name);
+  writeFileSync(file, `${[...lines, lines[lines.length - 1]].join('\n')}\n`, 'utf8');
+  return file;
+}
+
+test('--unique reports duplicated id cards, phones and bank cards', (t) => {
+  const dir = tempDir(t);
+  const clean = join(dir, 'clean.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', clean]).status, 0);
+  const file = duplicateRows(dir, clean, 'dup.csv');
+
+  const result = run(VERIFY, [file, '--unique'], dir);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /✘ 唯一性：3 处异常/);
+  assert.match(result.stdout, /身份证号 与第/);
+  assert.match(result.stdout, /手机号 与第/);
+  assert.match(result.stdout, /银行卡号 与第/);
+});
+
+test('duplicates stay unreported without --unique', (t) => {
+  const dir = tempDir(t);
+  const clean = join(dir, 'clean.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', clean]).status, 0);
+  const file = duplicateRows(dir, clean, 'dup.csv');
+
+  const result = run(VERIFY, [file], dir);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /- 唯一性：跳过/);
+});
+
+test('a clean file passes the uniqueness check', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'clean.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]).status, 0);
+
+  const result = run(VERIFY, [file, '--unique'], dir);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /✔ 唯一性：全部通过/);
+  assert.match(result.stdout, /唯一性）/);
+});
+
+test('--refdate auto derives the ceiling from the largest generated timestamp', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'auto.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]).status, 0);
+
+  const ok = run(VERIFY, [file, '--refdate', 'auto'], dir);
+  assert.equal(ok.status, 0, '同一天 00:00 的生成时间不应被判越界\n' + ok.stdout);
+  assert.match(ok.stdout, /时间基准 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（由数据里最大的生成时间反推）/);
+
+  const lines = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  const cells = lines[1].split(',');
+  cells[13] = '2099-01-01';
+  lines[1] = cells.join(',');
+  writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+
+  const bad = run(VERIFY, [file, '--refdate', 'auto'], dir);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stdout, /开户日期晚于时间基准/);
+});
+
+test('--refdate today accepts data generated on an earlier day', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'today.csv');
+  assert.equal(generate(dir, ['-n', '3', '--seed', '42', '--refdate', '2026-01-01', '-o', file]).status, 0);
+
+  const result = run(VERIFY, [file, '--refdate', 'today'], dir);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /时间基准 \d{4}-\d{2}-\d{2}（今天）/);
+});

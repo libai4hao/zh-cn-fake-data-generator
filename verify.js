@@ -27,11 +27,20 @@ const REQUIRED_COLUMNS = [
 const PLACEHOLDER_CITY_NAMES = new Set(['市辖区', '县', '省直辖县级行政区划', '自治区直辖县级行政区划']);
 // 这些列必须以字符串出现：数字会丢前导零（手机号）或末位精度（身份证号、银行卡号）
 const STRING_ONLY_COLUMNS = ['手机号', '身份证号', '银行卡号'];
+// 加了 --unique 才查的列：查重需要额外内存，默认不付这个代价
+const UNIQUE_COLUMNS = ['身份证号', '手机号', '银行卡号'];
+
+function startOfToday() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
 
 function parseArgs(argv) {
   let file = null;
   let limit = Infinity;
   let refDate = null;
+  let refDateSource = null;
+  let unique = false;
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--limit') {
@@ -41,13 +50,24 @@ function parseArgs(argv) {
       }
       limit = Number(value);
       i += 1;
+    } else if (token === '--unique') {
+      unique = true;
     } else if (token === '--refdate') {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith('-')) throw new Error('--refdate 缺少值');
-      const ymd = parseYmd(value);
-      if (!ymd) throw new Error(`--refdate 必须是合法日期 YYYY-MM-DD，收到：${value}`);
-      refDate = new Date(ymd.year, ymd.month - 1, ymd.day);
-      if (refDate < new Date(2016, 0, 1)) throw new Error('--refdate 不能早于 2016-01-01');
+      if (value === 'today') {
+        refDate = startOfToday();
+        refDateSource = 'today';
+      } else if (value === 'auto') {
+        refDate = 'auto';
+        refDateSource = 'auto';
+      } else {
+        const ymd = parseYmd(value);
+        if (!ymd) throw new Error(`--refdate 必须是合法日期 YYYY-MM-DD、today 或 auto，收到：${value}`);
+        refDate = new Date(ymd.year, ymd.month - 1, ymd.day);
+        refDateSource = 'value';
+      }
+      if (refDate !== 'auto' && refDate < new Date(2016, 0, 1)) throw new Error('--refdate 不能早于 2016-01-01');
       i += 1;
     } else if (token.startsWith('-')) {
       throw new Error(`未知选项：${token}`);
@@ -57,7 +77,7 @@ function parseArgs(argv) {
       throw new Error(`只能指定一个待校验文件，收到额外参数：${token}`);
     }
   }
-  return { file: file ?? 'fake-data.csv', limit, refDate };
+  return { file: file ?? 'fake-data.csv', limit, refDate, refDateSource, unique };
 }
 
 /* ---------- 独立实现的校验算法 ---------- */
@@ -108,6 +128,12 @@ function parseYmd(text) {
 function formatYmd(date) {
   const pad = (value) => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** 反序列化回 YYYY-MM-DD HH:MM:SS，auto 基准带时分秒，文案不能只显示日期 */
+function formatDateTime(date) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${formatYmd(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 /** 解析 YYYY-MM-DD HH:MM:SS */
@@ -307,10 +333,28 @@ function checkRecord(rec, stat, refDate = null) {
   }
 }
 
+/* ---------- 唯一性（--unique 才启用） ---------- */
+
+function checkUnique(rec, stat, seen) {
+  for (const column of UNIQUE_COLUMNS) {
+    const value = rec[column];
+    if (!value) continue;
+    const key = `${column}\u0000${value}`;
+    const first = seen.get(key);
+    if (first === undefined) {
+      seen.set(key, rec['序号']);
+    } else {
+      stat.dupBad.push(`第 ${rec['序号']} 行 ${column} 与第 ${first} 行重复 ${value}`);
+    }
+  }
+}
+
 /* ---------- 主流程 ---------- */
 
 function main() {
-  const { file: fileArg, limit, refDate } = parseArgs(process.argv.slice(2));
+  const {
+    file: fileArg, limit, refDate: refArg, refDateSource, unique,
+  } = parseArgs(process.argv.slice(2));
   const path = resolve(process.cwd(), fileArg);
   const raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
   const trimmed = raw.trimStart();
@@ -318,32 +362,60 @@ function main() {
 
   const isJson = trimmed.startsWith('[') || trimmed.startsWith('{');
   const source = isJson ? loadJson(trimmed) : loadCsv(raw);
+  if (source.records.length === 0) throw new Error(`${source.kind} 没有可校验的数据行`);
+
+  let refDate = refArg;
+  let refNote = '';
+  let refText = '';
+  if (refArg === 'auto') {
+    // 从数据自身反推上界：生成器的 refdate 默认是"当天"，历史数据不该被今天判死
+    let max = null;
+    for (const record of source.records) {
+      const at = parseDateTime(normalize(record)['数据生成时间']);
+      if (at && (max === null || at > max)) max = at;
+    }
+    // 基准取最大时间戳本身，截到当天 00:00 会把那条记录自己判成越界
+    refDate = max;
+    refNote = max ? '（由数据里最大的生成时间反推）' : '（数据里没有合法的生成时间）';
+    refText = max ? formatDateTime(max) : '';
+  } else if (refDateSource === 'today') {
+    refNote = '（今天）';
+  }
+  if (refDate && !refText) refText = formatYmd(refDate);
 
   const stat = {
     total: 0, checked: 0,
-    idBad: [], cardBad: [], phoneBad: [], addressBad: [], sexBad: [], dateBad: [],
+    idBad: [], cardBad: [], phoneBad: [], addressBad: [], sexBad: [], dateBad: [], dupBad: [],
   };
+  const seen = unique ? new Map() : null;
 
   for (const record of source.records) {
     stat.total += 1;
     if (stat.checked >= limit) continue;
     stat.checked += 1;
-    checkRecord(normalize(record), stat, refDate);
+    const normalized = normalize(record);
+    checkRecord(normalized, stat, refDate);
+    if (unique) checkUnique(normalized, stat, seen);
   }
-
-  if (stat.total === 0) throw new Error(`${source.kind} 没有可校验的数据行`);
 
   const failList = [
     ['身份证', stat.idBad], ['区划码', stat.addressBad], ['性别标志', stat.sexBad],
     ['银行卡', stat.cardBad], ['手机号', stat.phoneBad], ['日期列', stat.dateBad],
+    ['唯一性', unique ? stat.dupBad : null],
   ];
 
   console.log(`文件：${path}`);
   console.log(`格式：${source.kind}`);
   console.log(`总行数 ${stat.total}，校验 ${stat.checked} 行`);
-  console.log(refDate ? `时间基准 ${formatYmd(refDate)}（校验日期列上界）` : '时间基准 未指定（跳过日期列上界校验，加 --refdate 2026-01-01 可启用）');
+  console.log(refDate
+    ? `时间基准 ${refText}${refNote}（校验日期列上界）`
+    : `时间基准 未指定${refNote || '（跳过日期列上界校验，加 --refdate 2026-01-01 可启用）'}`);
   let failed = 0;
   for (const [name, list] of failList) {
+    if (list === null) {
+      console.log(`- ${name}：跳过（加 --unique 启用身份证 / 手机号 / 银行卡查重）`);
+      continue;
+    }
     failed += list.length;
     const mark = list.length === 0 ? '✔' : '✘';
     console.log(`${mark} ${name}：${list.length ? `${list.length} 处异常` : '全部通过'}`);
@@ -355,7 +427,8 @@ function main() {
     console.error(`\n✘ 共 ${failed} 处异常`);
     process.exitCode = 1;
   } else {
-    console.log('\n✔ 所有校验项通过（GB 11643 校验码 / Luhn / 区划码 / 性别标志 / 手机号格式 / 日期列格式）');
+    const extras = `${unique ? ' / 唯一性' : ''}`;
+    console.log(`\n✔ 所有校验项通过（GB 11643 校验码 / Luhn / 区划码 / 性别标志 / 手机号格式 / 日期列格式${extras}）`);
   }
 }
 

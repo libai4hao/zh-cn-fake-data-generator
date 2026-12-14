@@ -6,7 +6,18 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const regions = JSON.parse(readFileSync(join(ROOT, 'data', 'regions.json'), 'utf8'));
+const meta = JSON.parse(readFileSync(join(ROOT, 'data', 'regions.meta.json'), 'utf8'));
 const placeholderCityNames = new Set(['市辖区', '县', '省直辖县级行政区划', '自治区直辖县级行政区划']);
+
+test('region meta records the same node counts as regions.json', () => {
+  const counts = {
+    provinces: regions.length,
+    cities: regions.reduce((sum, p) => sum + p.cities.length, 0),
+    districts: regions.reduce((sum, p) => sum + p.cities.reduce((t, c) => t + c.districts.length, 0), 0),
+  };
+  assert.deepEqual(meta.counts, counts, 'data/regions.meta.json 的节点数与 regions.json 不一致，重新跑一次 node build-regions.mjs');
+  assert.equal(meta.source, 'china-division');
+});
 
 test('region data contains no aggregate placeholder city names', () => {
   const placeholders = [];

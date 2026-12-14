@@ -1,0 +1,11 @@
+{
+  "source": "china-division",
+  "sourceVersion": null,
+  "note": "入库时未记录来源版本；用 node build-regions.mjs 重建会写入当时的版本与时间",
+  "addedAt": "2026-12-11",
+  "counts": {
+    "provinces": 31,
+    "cities": 342,
+    "districts": 2978
+  }
+}
